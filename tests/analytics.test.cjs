@@ -51,7 +51,7 @@ test("custom range includes the complete local end date and rejects reversed dat
     assert.equal(new Date(bounds.end * 1000).getDate(), 4);
     assert.equal(bounds.end - bounds.start, 3 * 24 * 3600);
     const fallback = getAnalyticsBounds("custom", localNoon("2026-04-10"), "2026-04-04", "2026-04-03");
-    assert.equal(fallback.start, getAnalyticsBounds("month", localNoon("2026-04-10")).start);
+    assert.equal(fallback.start, getAnalyticsBounds("month", localNoon("2026-04-10")).start);\n    const invalid = getAnalyticsBounds("custom", localNoon("2026-04-10"), "2026-02-30", "2026-03-02");\n    assert.equal(invalid.start, fallback.start);
   });
 });
 
@@ -75,9 +75,9 @@ test("range edges are half-open and stable across timezone offsets", () => {
 test("metrics use current status, exclude cancelled tasks, and count only currently overdue open tasks", () => {
   const bounds = { start: 100, end: 200 };
   const metrics = getAnalyticsMetrics([
-    { created_at: 100, status: "completed", due_at: 90 },
+    { created_at: 100, status: "completed", due_at: 90, completed_at: 300 },
     { created_at: 120, status: "todo", due_at: 99 },
-    { created_at: 130, status: "in_progress", due_at: 150 },
+    { created_at: 130, status: "in_progress", due_at: 100 },
     { created_at: 140, status: "cancelled", due_at: 80 },
     { created_at: 199, status: "completed", due_at: null },
     { created_at: 200, status: "completed", due_at: null },
