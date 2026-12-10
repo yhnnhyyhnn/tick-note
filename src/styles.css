@@ -144,3 +144,10 @@
 .task-tag-chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
 .tag-manage-actions { display: flex; gap: 8px; }
 .tag-rename-input { width: 150px; padding: 6px 8px; border: 1px solid var(--line, #e7e9ee); border-radius: 7px; }
+
+
+.managed-note-wrap { position: relative; min-width: 0; }
+.managed-note-wrap .managed-note { width: 100%; padding-bottom: 36px; cursor: pointer; }
+.note-trash-action { position: absolute; right: 12px; bottom: 9px; border: 0; background: transparent; color: #b45b5b; font-size: 10px; cursor: pointer; }
+.note-trash-action:hover { color: #923f3f; text-decoration: underline; }
+.trash-tabs { margin: 0 0 14px; }
