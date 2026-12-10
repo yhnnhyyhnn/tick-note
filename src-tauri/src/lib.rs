@@ -188,6 +188,8 @@ fn create_task(
             "INSERT OR IGNORE INTO note_tasks (note_id, task_id, sort_order) VALUES (?1, ?2, 0)",
             params![note_id, id],
         ).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE notes SET note_type = 'checklist', updated_at = ?1 WHERE id = ?2", params![now, note_id])
+            .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(id)
@@ -205,6 +207,22 @@ fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, S
             due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
         }),
     ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_note_tasks(db: State<'_, storage::DbState>, note_id: String) -> Result<Vec<TaskRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT t.id, t.title, t.description, t.status, t.priority, t.category_id, t.due_at, t.completed_at, t.created_at, t.updated_at FROM tasks t JOIN note_tasks nt ON nt.task_id = t.id WHERE nt.note_id = ?1 AND t.deleted_at IS NULL ORDER BY nt.sort_order, t.created_at"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map(params![note_id], |row| Ok(TaskRecord {
+        id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
+        status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+        due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
+    })).map_err(|e| e.to_string())?;
+    let mut tasks = Vec::new();
+    for row in rows { tasks.push(row.map_err(|e| e.to_string())?); }
+    Ok(tasks)
 }
 
 #[tauri::command]
@@ -743,6 +761,7 @@ pub fn run() {
             list_notes,
             create_task,
             get_task,
+            list_note_tasks,
             list_categories,
             create_category,
             delete_category,
