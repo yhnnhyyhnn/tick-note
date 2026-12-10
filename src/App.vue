@@ -45,6 +45,7 @@ const reminderTaskTitle = ref("正在加载任务…");
 const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
 let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
+let unlistenNavigateSettings: (() => void) | undefined;
 const selectedTaskId = ref("");
 const autostartEnabled = ref(false);
 const backupStatus = ref("");
@@ -209,6 +210,7 @@ onMounted(async () => {
         selectedTaskId.value = event.payload;
         activeNav.value = "tasks";
       });
+      unlistenNavigateSettings = await listen("navigate-settings", () => { activeNav.value = "settings"; });
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
@@ -223,7 +225,7 @@ onMounted(async () => {
   }
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
-onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); unlistenReminder?.(); unlistenNavigateTask?.(); });
+onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); unlistenReminder?.(); unlistenNavigateTask?.(); unlistenNavigateSettings?.(); });
 </script>
 
 <template>
