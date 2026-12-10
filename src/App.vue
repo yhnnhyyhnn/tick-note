@@ -9,6 +9,23 @@ const isNoteWindow = params.get("surface") === "note";
 const isReminderWindow = params.get("surface") === "reminder";
 const reminderTaskId = params.get("id") ?? "";
 const noteId = params.get("id") ?? "local-preview";
+const noteTheme = ref("cream");
+const noteOpacity = ref(0.94);
+const noteFontSize = ref(14);
+const noteThemes = [
+  {id:"cream",color:"#F4EEDC",label:"奶油白"},
+  {id:"mint",color:"#E2EFE8",label:"薄荷绿"},
+  {id:"blue",color:"#E4EBF5",label:"雾霾蓝"},
+  {id:"lilac",color:"#EEE7F5",label:"淡雅紫"},
+  {id:"coral",color:"#F5E5E2",label:"浅珊瑚"},
+  {id:"dark",color:"#30343B",label:"深空灰"}
+];
+const noteBackground = computed(() => {
+  const colors:Record<string,[number,number,number]> = {cream:[244,238,220],mint:[226,239,232],blue:[228,235,245],lilac:[238,231,245],coral:[245,229,226],dark:[48,52,59]};
+  const [r,g,b] = colors[noteTheme.value] ?? colors.cream;
+  return `rgba(${r},${g},${b},${noteOpacity.value})`;
+});
+const noteTextColor = computed(() => noteTheme.value === "dark" ? "#F1F3F5" : "#424a59");
 const title = ref("今天要完成的事情");
 const body = ref("把重要的事情写下来，让思路保持清晰。\n\n• 完成产品方案\n• 验证桌面窗口\n• 整理开发任务");
 const saved = ref(true);
@@ -157,6 +174,14 @@ async function persistNote() {
     console.warn("Note persistence is available in the Tauri desktop runtime", error);
   }
 }
+async function persistAppearance() {
+  try { await invoke("update_note_appearance", { id: noteId, colorTheme: noteTheme.value, opacity: noteOpacity.value, fontSize: noteFontSize.value }); }
+  catch (error) { console.warn("Appearance settings are saved in the Tauri desktop runtime", error); }
+}
+function setNoteTheme(theme: string) {
+  noteTheme.value = theme;
+  void persistAppearance();
+}
 function markEditing() {
   saved.value = false;
   if (saveTimer !== undefined) window.clearTimeout(saveTimer);
@@ -188,9 +213,12 @@ onMounted(async () => {
   }
   if (isNoteWindow) {
     try {
-      const records = await invoke<Array<{id:string;title:string;content:string}>>("list_notes");
+      const records = await invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes");
       const record = records.find((item) => item.id === noteId);
-      if (record) { title.value = record.title; body.value = record.content; }
+      if (record) {
+        title.value = record.title; body.value = record.content;
+        noteTheme.value = record.color_theme; noteOpacity.value = record.opacity; noteFontSize.value = record.font_size;
+      }
     } catch (error) { console.warn("Note loading is available in the Tauri desktop runtime", error); }
   }
 });
@@ -201,16 +229,16 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
 <template>
   <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
 
-  <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact }">
+  <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact, dark:noteTheme==='dark' }" :style="{backgroundColor:noteBackground,color:noteTextColor}">
     <header class="note-toolbar" data-tauri-drag-region>
-      <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="toolbar-spacer"></div>
+      <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="theme-controls"><button v-for="theme in noteThemes" :key="theme.id" class="theme-swatch" :title="theme.label" :style="{background:theme.color}" :class="{selected:noteTheme===theme.id}" @click="setNoteTheme(theme.id)"></button></div><input v-model.number="noteOpacity" class="opacity-control" type="range" min="0.25" max="1" step="0.05" aria-label="便签透明度" @change="persistAppearance"/><div class="toolbar-spacer"></div>
       <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
       <button class="icon-button" title="迷你模式" @click="compact = !compact">↕</button>
       <button class="icon-button" title="隐藏便签" @click="hideCurrent">×</button>
     </header>
     <section class="note-content">
-      <input v-model="title" class="note-title" aria-label="便签标题" @input="markEditing"/>
-      <textarea v-if="!compact" v-model="body" class="note-editor" aria-label="便签内容" @input="markEditing"></textarea>
+      <input v-model="title" class="note-title" :style="{color:noteTextColor}" aria-label="便签标题" @input="markEditing"/>
+      <textarea v-if="!compact" v-model="body" class="note-editor" :style="{color:noteTextColor,fontSize:noteFontSize+'px'}" aria-label="便签内容" @input="markEditing"></textarea>
       <div v-if="!compact" class="note-footer"><span class="save-state"><i :class="{ saved }"></i>{{ saved ? "已保存" : "正在保存…" }}</span><span class="note-id">{{ noteId.slice(0,8) }}</span></div>
     </section>
   </main>
