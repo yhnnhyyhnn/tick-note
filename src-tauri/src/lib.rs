@@ -461,6 +461,10 @@ fn update_task_status(
     if status == "completed" || status == "cancelled" {
         tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
             .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
+            params![id],
+        ).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
