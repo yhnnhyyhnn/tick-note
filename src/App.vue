@@ -102,6 +102,16 @@ async function saveTaskEdit() {
 }
 
 const taskView = ref<"list" | "board">("list");
+const taskSearch = ref("");
+const taskStatusFilter = ref("all");
+const filteredTasks = computed(() => tasks.value.filter((task) => {
+  const query = taskSearch.value.trim().toLocaleLowerCase();
+  const matchesText = !query || (task.title + " " + task.description).toLocaleLowerCase().includes(query);
+  const matchesStatus = taskStatusFilter.value === "all" || task.status === taskStatusFilter.value;
+  return matchesText && matchesStatus;
+}));
+type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean};
+const reminders = ref<ReminderItem[]>([]);
 const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
 const backupStatus = ref("");
@@ -142,9 +152,10 @@ const weeklyTrend = computed(() => Array.from({length:7}, (_, index) => {
 }));
 const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item) => item.count)));
 const boardColumns = computed(() => [
-  {id:"todo",title:"待办",items:tasks.value.filter((task)=>task.status==="todo")},
-  {id:"in_progress",title:"进行中",items:tasks.value.filter((task)=>task.status==="in_progress")},
-  {id:"completed",title:"已完成",items:tasks.value.filter((task)=>task.status==="completed")}
+  {id:"todo",title:"待办",items:filteredTasks.value.filter((task)=>task.status==="todo")},
+  {id:"in_progress",title:"进行中",items:filteredTasks.value.filter((task)=>task.status==="in_progress")},
+  {id:"completed",title:"已完成",items:filteredTasks.value.filter((task)=>task.status==="completed")},
+  {id:"cancelled",title:"已取消",items:filteredTasks.value.filter((task)=>task.status==="cancelled")}
 ]);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
@@ -210,6 +221,23 @@ async function hideCurrent() {
 async function loadTasks() {
   try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
   catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
+}
+async function loadReminders() {
+  try { reminders.value = await invoke<ReminderItem[]>("list_reminders"); }
+  catch (error) { backupStatus.value = "提醒列表加载失败：" + String(error); }
+}
+async function setReminderEnabled(id: string, enabled: boolean) {
+  try {
+    await invoke("set_reminder_enabled", { id, enabled });
+    await loadReminders();
+  } catch (error) { backupStatus.value = "提醒状态更新失败：" + String(error); }
+}
+async function removeReminder(id: string) {
+  if (!window.confirm("删除此提醒后，将不再触发该提醒。确定继续吗？")) return;
+  try {
+    await invoke("delete_reminder", { id });
+    await loadReminders();
+  } catch (error) { backupStatus.value = "提醒删除失败：" + String(error); }
 }
 async function loadDeletedTasks() {
   try { deletedTasks.value = await invoke<TaskItem[]>("list_deleted_tasks"); }
@@ -452,6 +480,7 @@ onBeforeUnmount(() => {
         <button :class="{active:activeNav==='overview'}" @click="activeNav='overview'"><span>▦</span> 总览</button>
         <button :class="{active:activeNav==='notes'}" @click="activeNav='notes'"><span>▤</span> 我的便签</button>
         <button :class="{active:activeNav==='tasks'}" @click="activeNav='tasks'"><span>☷</span> 任务中心</button>
+        <button :class="{active:activeNav==='reminders'}" @click="activeNav='reminders'; loadReminders()"><span>◷</span> 提醒管理</button>
         <button :class="{active:activeNav==='trash'}" @click="activeNav='trash'; loadDeletedTasks()"><span>♲</span> 回收站</button>
         <button :class="{active:activeNav==='calendar'}" @click="activeNav='calendar'"><span>▦</span> 日历视图</button>
         <button :class="{active:activeNav==='analytics'}" @click="activeNav='analytics'"><span>⌁</span> 统计分析</button>
@@ -461,7 +490,7 @@ onBeforeUnmount(() => {
       <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button" @click="activeNav='settings'">⚙</button></div>
     </aside>
     <section class="workspace">
-      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='trash'?'回收站':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
+      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='reminders'?'提醒管理':activeNav==='trash'?'回收站':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
       <div class="page-content">
         <div v-if="reminderNotice" class="reminder-banner"><span>◷</span><div><strong>任务提醒</strong><small>{{reminderNotice}}</small></div><button @click="reminderNotice=''">×</button></div>
         <template v-if="activeNav==='overview'">
@@ -490,9 +519,17 @@ onBeforeUnmount(() => {
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
           <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskRecurrence" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天重复</option><option value="weekly">每周重复</option><option value="monthly">每月重复</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
-          <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
-            <div v-if="tasks.length"><div v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button><button class="text-button task-trash-button" @click="moveTaskToTrash(task.id)">删除</button></div></div>
-            <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
+          <div class="task-filter-toolbar">
+            <input v-model="taskSearch" type="search" placeholder="搜索任务标题或描述…" aria-label="搜索任务"/>
+            <select v-model="taskStatusFilter" aria-label="按状态筛选">
+              <option value="all">全部状态</option><option value="todo">待办</option><option value="in_progress">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option>
+            </select>
+            <button v-if="taskSearch || taskStatusFilter !== 'all'" class="text-button" @click="taskSearch=''; taskStatusFilter='all'">清除筛选</button>
+            <span>{{filteredTasks.length}} / {{tasks.length}} 项</span>
+          </div>
+          <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{filteredTasks.length}} 项匹配 · {{completed}} 项已完成</p></div></div>
+            <div v-if="filteredTasks.length"><div v-for="task in filteredTasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button><button class="text-button task-trash-button" @click="moveTaskToTrash(task.id)">删除</button></div></div>
+            <div v-else class="empty-tasks">{{tasks.length ? "没有符合当前搜索和筛选条件的任务。" : "还没有任务，先添加一件要做的事吧。"}}</div>
             <form v-if="editingTaskId" class="task-edit-panel" @submit.prevent="saveTaskEdit">
               <div class="panel-heading"><div><h2>编辑任务</h2><p>修改后会同步更新本地任务记录和关联提醒。</p></div><button type="button" class="text-button" @click="cancelTaskEdit">取消</button></div>
               <input v-model="editTaskTitle" maxlength="240" required placeholder="任务标题"/>
@@ -508,6 +545,26 @@ onBeforeUnmount(() => {
             </form>
           </article>
           <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
+        </template>
+        <template v-else-if="activeNav==='reminders'">
+          <div class="page-heading"><div><div class="date-label">REMINDER MANAGEMENT</div><h1>提醒管理</h1><p>集中查看任务提醒，按需暂停、恢复或删除。</p></div><button class="secondary-button" @click="loadReminders">刷新</button></div>
+          <article class="panel task-list-panel">
+            <div class="panel-heading"><div><h2>全部提醒</h2><p>{{reminders.length}} 条提醒 · {{reminders.filter(item=>item.is_enabled).length}} 条启用中</p></div></div>
+            <div v-if="reminders.length">
+              <div v-for="item in reminders" :key="item.id" class="reminder-manage-row">
+                <div class="reminder-manage-main">
+                  <strong>{{item.task_title}}</strong>
+                  <small>{{item.next_fire_at ? new Date(item.next_fire_at*1000).toLocaleString() : "未安排下一次触发"}} · {{item.recurrence_rule ? (item.recurrence_rule==='daily'?'每天重复':item.recurrence_rule==='weekly'?'每周重复':'每月重复') : "单次提醒"}}</small>
+                  <small v-if="item.lead_minutes">提前 {{item.lead_minutes}} 分钟提醒</small>
+                </div>
+                <span class="reminder-state" :class="{enabled:item.is_enabled}">{{item.is_enabled?'启用中':'已暂停'}}</span>
+                <button class="text-button" @click="setReminderEnabled(item.id,!item.is_enabled)">{{item.is_enabled?'暂停':'恢复'}}</button>
+                <button class="text-button task-trash-button" @click="removeReminder(item.id)">删除</button>
+              </div>
+            </div>
+            <div v-else class="empty-tasks">目前没有提醒。创建带截止时间的任务即可添加提醒。</div>
+            <p v-if="backupStatus" class="backup-status">{{backupStatus}}</p>
+          </article>
         </template>
         <template v-else-if="activeNav==='trash'">
           <div class="page-heading"><div><div class="date-label">RECYCLE BIN</div><h1>回收站</h1><p>删除的任务会保留在这里，可恢复或永久删除。</p></div><button class="secondary-button" @click="loadDeletedTasks">刷新</button></div>
