@@ -31,10 +31,9 @@ fn create_note_window(
     app: AppHandle,
     db: State<'_, storage::DbState>,
     note_id: Option<String>,
-    category_id: Option<String>,
 ) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let label = format!("note-{}", id.replace('-', ""));
+    let label = format!("note-{id}");
     if let Some(existing) = app.get_webview_window(&label) {
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
