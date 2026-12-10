@@ -619,6 +619,35 @@ fn restore_note_windows(app: &AppHandle) {
 }
 
 #[tauri::command]
+fn show_tasks_center(app: AppHandle) -> Result<(), String> {
+    show_management_center(app.clone())?;
+    app.emit("navigate-task", ()).map_err(|e| e.to_string())
+}
+
+fn show_settings_center(app: AppHandle) -> Result<(), String> {
+    show_management_center(app.clone())?;
+    app.emit("navigate-settings", ()).map_err(|e| e.to_string())
+}
+
+fn toggle_all_note_windows(app: &AppHandle) {
+    let windows: Vec<_> = app.webview_windows().into_values()
+        .filter(|window| window.label().starts_with("note-"))
+        .collect();
+    let should_hide = windows.iter().any(|window| window.is_visible().unwrap_or(false));
+    for window in windows {
+        if should_hide { let _ = window.hide(); } else { let _ = window.show(); }
+        if let Some(note_id) = window.label().strip_prefix("note-") {
+            let state = app.state::<storage::DbState>();
+            if let Ok(connection) = state.0.lock() {
+                let _ = connection.execute(
+                    "UPDATE note_windows SET is_hidden = ?1, updated_at = ?2 WHERE note_id = ?3",
+                    params![should_hide, now_unix(), note_id],
+                );
+            };
+        }
+    }
+}
+
 fn show_management_center(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("manager").ok_or("Management window is not available")?;
     window.show().map_err(|e| e.to_string())?;
@@ -663,9 +692,12 @@ pub fn run() {
             app.global_shortcut().register(new_note_shortcut)?;
 
             let open_item = MenuItem::with_id(app, "open", "打开管理中心", true, None::<&str>)?;
+            let tasks_item = MenuItem::with_id(app, "tasks", "打开任务中心", true, None::<&str>)?;
             let new_item = MenuItem::with_id(app, "new-note", "新建便签", true, None::<&str>)?;
+            let toggle_notes_item = MenuItem::with_id(app, "toggle-notes", "显示 / 隐藏全部便签", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Tick Note", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &new_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &tasks_item, &new_item, &toggle_notes_item, &settings_item, &quit_item])?;
 
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().cloned().expect("Default application icon is configured"))
@@ -674,10 +706,13 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => { let _ = show_management_center(app.clone()); }
+                    "tasks" => { let _ = show_tasks_center(app.clone()); }
                     "new-note" => {
                         let state = app.state::<storage::DbState>();
                         let _ = create_note_window(app.clone(), state, None);
                     }
+                    "toggle-notes" => toggle_all_note_windows(app),
+                    "settings" => { let _ = show_settings_center(app.clone()); }
                     "quit" => app.exit(0),
                     _ => {}
                 })
