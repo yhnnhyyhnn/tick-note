@@ -4,7 +4,8 @@
   "description": "Default capabilities for Tick Note desktop windows",
   "windows": [
     "manager",
-    "note-*"
+    "note-*",
+    "reminder-*"
   ],
   "permissions": [
     "core:default",
