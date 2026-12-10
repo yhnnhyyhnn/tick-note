@@ -36,6 +36,8 @@ const compact = ref(false);
 const activeNav = ref("overview");
 type TaskItem = {id:string;title:string;description:string;status:string;priority:number;category_id:string|null;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
 const tasks = ref<TaskItem[]>([]);
+type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean};
+const reminders = ref<ReminderItem[]>([]);
 const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
@@ -210,6 +212,24 @@ async function loadTasks() {
   try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
   catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
 }
+async function loadReminders() {
+  try { reminders.value = await invoke<ReminderItem[]>("list_reminders"); }
+  catch (error) { backupStatus.value = "提醒列表加载失败：" + String(error); }
+}
+async function setReminderEnabled(id: string, enabled: boolean) {
+  try {
+    await invoke("set_reminder_enabled", { id, enabled });
+    await loadReminders();
+  } catch (error) { backupStatus.value = "提醒状态更新失败：" + String(error); }
+}
+async function removeReminder(id: string) {
+  if (!window.confirm("删除此提醒后，将不再触发该提醒。确定继续吗？")) return;
+  try {
+    await invoke("delete_reminder", { id });
+    await loadReminders();
+  } catch (error) { backupStatus.value = "提醒删除失败：" + String(error); }
+}
+
 async function loadCategories() {
   try { categories.value = await invoke("list_categories"); }
   catch (error) { console.warn("Categories are available in the Tauri desktop runtime", error); }
@@ -425,6 +445,7 @@ onBeforeUnmount(() => {
         <button :class="{active:activeNav==='overview'}" @click="activeNav='overview'"><span>▦</span> 总览</button>
         <button :class="{active:activeNav==='notes'}" @click="activeNav='notes'"><span>▤</span> 我的便签</button>
         <button :class="{active:activeNav==='tasks'}" @click="activeNav='tasks'"><span>☷</span> 任务中心</button>
+        <button :class="{active:activeNav==='reminders'}" @click="activeNav='reminders'; loadReminders()"><span>◷</span> 提醒管理</button>
         <button :class="{active:activeNav==='calendar'}" @click="activeNav='calendar'"><span>▦</span> 日历视图</button>
         <button :class="{active:activeNav==='analytics'}" @click="activeNav='analytics'"><span>⌁</span> 统计分析</button>
       </nav>
@@ -480,6 +501,25 @@ onBeforeUnmount(() => {
             </form>
           </article>
           <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
+        </template>
+        <template v-else-if="activeNav==='reminders'">
+          <div class="page-heading"><div><div class="date-label">REMINDER MANAGEMENT</div><h1>提醒管理</h1><p>集中查看任务提醒，按需暂停、恢复或删除。</p></div><button class="secondary-button" @click="loadReminders">刷新</button></div>
+          <article class="panel task-list-panel">
+            <div class="panel-heading"><div><h2>全部提醒</h2><p>{{reminders.length}} 条提醒 · {{reminders.filter(item=>item.is_enabled).length}} 条启用中</p></div></div>
+            <div v-if="reminders.length">
+              <div v-for="item in reminders" :key="item.id" class="reminder-manage-row">
+                <div class="reminder-manage-main">
+                  <strong>{{item.task_title}}</strong>
+                  <small>{{item.next_fire_at ? new Date(item.next_fire_at*1000).toLocaleString() : "未安排下一次触发"}} · {{item.recurrence_rule ? (item.recurrence_rule==='daily'?'每天重复':item.recurrence_rule==='weekly'?'每周重复':'每月重复') : "单次提醒"}}</small>
+                  <small v-if="item.lead_minutes">提前 {{item.lead_minutes}} 分钟提醒</small>
+                </div>
+                <span class="reminder-state" :class="{enabled:item.is_enabled}">{{item.is_enabled?'启用中':'已暂停'}}</span>
+                <button class="text-button" @click="setReminderEnabled(item.id,!item.is_enabled)">{{item.is_enabled?'暂停':'恢复'}}</button>
+                <button class="text-button task-trash-button" @click="removeReminder(item.id)">删除</button>
+              </div>
+            </div>
+            <div v-else class="empty-tasks">目前没有提醒。创建带截止时间的任务即可添加提醒。</div>
+          </article>
         </template>
         <template v-else-if="activeNav==='calendar'">
           <div class="page-heading"><div><div class="date-label">DEADLINE CALENDAR</div><h1>日历视图</h1><p>按截止日期查看任务安排。</p></div><div class="calendar-month-nav"><button @click="changeMonth(-1)">‹</button><strong>{{calendarTitle}}</strong><button @click="changeMonth(1)">›</button><button class="today-button" @click="calendarDate=new Date()">今天</button></div></div>
