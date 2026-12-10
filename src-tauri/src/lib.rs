@@ -170,6 +170,20 @@ fn create_task(
 }
 
 #[tauri::command]
+fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.query_row(
+        "SELECT id, title, description, status, priority, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+        params![id],
+        |row| Ok(TaskRecord {
+            id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
+            status: row.get(3)?, priority: row.get(4)?, due_at: row.get(5)?,
+            completed_at: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+        }),
+    ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
@@ -351,10 +365,46 @@ fn start_reminder_scheduler(app: AppHandle) {
                 .title("Tick Note · 任务提醒")
                 .body(notice.title.clone())
                 .show();
-            let _ = app.emit("reminder-fired", notice);
+            let _ = app.emit("reminder-fired", notice.clone());
+            show_reminder_popup(&app, &notice);
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
+}
+
+#[tauri::command]
+fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
+    show_management_center(app.clone())?;
+    app.emit("navigate-task", task_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn close_current_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
+    let label = format!("reminder-{}", notice.reminder_id);
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::App(format!("index.html?surface=reminder&id={}", notice.task_id).into()),
+    )
+    .title("Tick Note · 任务提醒")
+    .inner_size(360.0, 190.0)
+    .min_inner_size(320.0, 170.0)
+    .center()
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .visible(true)
+    .build();
 }
 
 #[tauri::command]
@@ -503,8 +553,11 @@ pub fn run() {
             save_note,
             list_notes,
             create_task,
+            get_task,
             list_tasks,
             update_task_status,
+            open_task_from_reminder,
+            close_current_window,
             get_dashboard_stats,
             create_reminder,
             list_reminders,
