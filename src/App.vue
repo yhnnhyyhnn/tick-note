@@ -8,6 +8,8 @@ const params = new URLSearchParams(window.location.search);
 const isNoteWindow = params.get("surface") === "note";
 const isReminderWindow = params.get("surface") === "reminder";
 const reminderTaskId = params.get("id") ?? "";
+const reminderExecutionId = params.get("execution_id") ?? "";
+const reminderSnoozeError = ref("");
 const noteId = params.get("id") ?? "local-preview";
 const noteTheme = ref("cream");
 const noteOpacity = ref(0.94);
@@ -303,6 +305,14 @@ async function openReminderTask() {
 async function completeReminderTask() {
   try { await invoke("update_task_status", { id: reminderTaskId, status: "completed" }); await closeReminder(); }
   catch (error) { console.error("Unable to complete reminded task", error); }
+}
+async function snoozeReminder(delayMinutes: number) {
+  try {
+    await invoke("snooze_reminder_occurrence", { executionId: reminderExecutionId, delayMinutes });
+    await closeReminder();
+  } catch (error) {
+    reminderSnoozeError.value = String(error);
+  }
 }
 async function togglePin() {
   pinned.value = !pinned.value;
@@ -665,7 +675,7 @@ onBeforeUnmount(() => {
       <footer class="global-search-footer">搜索范围：便签标题与内容 · 任务标题、描述、分类与标签</footer>
     </section>
   </div>
-  <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
+  <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-snooze"><span>稍后提醒</span><button @click="snoozeReminder(5)">5 分钟</button><button @click="snoozeReminder(15)">15 分钟</button><button @click="snoozeReminder(60)">1 小时</button><button @click="snoozeReminder(1440)">明天</button></div><small v-if="reminderSnoozeError" class="reminder-delivery-error">{{reminderSnoozeError}}</small><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
 
   <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact, dark:noteTheme==='dark' }" :style="{backgroundColor:noteBackground,color:noteTextColor}">
     <header class="note-toolbar" data-tauri-drag-region>
