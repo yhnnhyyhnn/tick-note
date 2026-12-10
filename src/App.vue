@@ -126,7 +126,7 @@ async function createTask() {
   if (!cleanTitle) return;
   try {
     const dueAt = newTaskDue.value ? Math.floor(new Date(newTaskDue.value).getTime() / 1000) : null;
-    const taskId = await invoke<string>("create_task", { title: cleanTitle, description: "", dueAt, priority: 2, noteId: null });
+    const taskId = await invoke<string>("create_task", { title: cleanTitle, description: "", dueAt, priority: 2, noteId: null, categoryId: newTaskCategory.value || null });
     if (dueAt !== null) {
       await invoke("create_reminder", { taskId, dueAt, leadMinutes: newTaskLead.value });
     }
