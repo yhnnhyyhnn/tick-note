@@ -12,6 +12,8 @@ const noteId = params.get("id") ?? "local-preview";
 const noteTheme = ref("cream");
 const noteOpacity = ref(0.94);
 const noteFontSize = ref(14);
+const noteTasks = ref<TaskItem[]>([]);
+const newNoteTaskTitle = ref("");
 const noteThemes = [
   {id:"cream",color:"#F4EEDC",label:"奶油白"},
   {id:"mint",color:"#E2EFE8",label:"薄荷绿"},
@@ -179,6 +181,26 @@ async function persistAppearance() {
   try { await invoke("update_note_appearance", { id: noteId, colorTheme: noteTheme.value, opacity: noteOpacity.value, fontSize: noteFontSize.value }); }
   catch (error) { console.warn("Appearance settings are saved in the Tauri desktop runtime", error); }
 }
+async function loadNoteTasks() {
+  try { noteTasks.value = await invoke<TaskItem[]>("list_note_tasks", { noteId }); }
+  catch (error) { console.warn("Note checklist is available in the Tauri desktop runtime", error); }
+}
+async function createNoteTask() {
+  const taskTitle = newNoteTaskTitle.value.trim();
+  if (!taskTitle) return;
+  try {
+    await invoke("create_task", { title: taskTitle, description: "", dueAt: null, priority: 2, noteId, categoryId: null });
+    newNoteTaskTitle.value = "";
+    await loadNoteTasks();
+  } catch (error) { console.error("Unable to add checklist item", error); }
+}
+async function toggleNoteTask(id: string) {
+  const task = noteTasks.value.find((item) => item.id === id);
+  if (!task) return;
+  const status = task.status === "completed" ? "todo" : "completed";
+  try { await invoke("update_task_status", { id, status }); await loadNoteTasks(); }
+  catch (error) { console.error("Unable to update checklist item", error); }
+}
 function setNoteTheme(theme: string) {
   noteTheme.value = theme;
   void persistAppearance();
@@ -214,6 +236,7 @@ onMounted(async () => {
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
+    await loadNoteTasks();
     try {
       const records = await invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes");
       const record = records.find((item) => item.id === noteId);
@@ -241,6 +264,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
     <section class="note-content">
       <input v-model="title" class="note-title" :style="{color:noteTextColor}" aria-label="便签标题" @input="markEditing"/>
       <textarea v-if="!compact" v-model="body" class="note-editor" :style="{color:noteTextColor,fontSize:noteFontSize+'px'}" aria-label="便签内容" @input="markEditing"></textarea>
+      <section v-if="!compact" class="note-checklist"><div class="checklist-heading"><strong>任务清单</strong><span>{{noteTasks.filter(task=>task.status==='completed').length}} / {{noteTasks.length}}</span></div><label v-for="task in noteTasks" :key="task.id" class="checklist-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleNoteTask(task.id)"/><span :class="{done:task.status==='completed'}">{{task.title}}</span></label><form class="checklist-add" @submit.prevent="createNoteTask"><input v-model="newNoteTaskTitle" placeholder="添加清单任务…"/><button type="submit">＋</button></form></section>
       <div v-if="!compact" class="note-footer"><span class="save-state"><i :class="{ saved }"></i>{{ saved ? "已保存" : "正在保存…" }}</span><span class="note-id">{{ noteId.slice(0,8) }}</span></div>
     </section>
   </main>
