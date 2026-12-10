@@ -151,3 +151,16 @@
 .note-trash-action { position: absolute; right: 12px; bottom: 9px; border: 0; background: transparent; color: #b45b5b; font-size: 10px; cursor: pointer; }
 .note-trash-action:hover { color: #923f3f; text-decoration: underline; }
 .trash-tabs { margin: 0 0 14px; }
+
+.global-search-backdrop{position:fixed;inset:0;z-index:1000;background:rgba(27,32,43,.34);backdrop-filter:blur(5px);display:flex;justify-content:center;align-items:flex-start;padding:13vh 20px 24px}
+.global-search-dialog{width:min(620px,100%);max-height:72vh;overflow:hidden;background:#fff;border:1px solid #e8ebf1;border-radius:16px;box-shadow:0 24px 80px #20283b35;display:flex;flex-direction:column}
+.global-search-input-wrap{height:62px;display:flex;align-items:center;gap:12px;padding:0 18px;border-bottom:1px solid #edf0f4;color:#929bad}
+.global-search-input-wrap>span{font-size:23px}.global-search-input-wrap input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:#343b49;font-size:15px}
+.global-search-input-wrap kbd,.global-search-result kbd{border:1px solid #e5e8ee;border-radius:5px;padding:3px 6px;color:#929aaa;font-size:10px;white-space:nowrap}
+.global-search-input-wrap button{border:0;background:transparent;color:#929aaa;font-size:22px;cursor:pointer}
+.global-search-hint,.global-search-empty{padding:28px 22px;color:#929aaa;font-size:13px;text-align:center}
+.global-search-results{overflow:auto;padding:10px 12px 14px}.global-search-results h3{margin:12px 8px 7px;color:#9aa2b1;font-size:11px;font-weight:600;letter-spacing:.08em}
+.global-search-result{width:100%;display:flex;align-items:center;gap:12px;padding:11px 10px;border:0;border-radius:9px;background:transparent;text-align:left;cursor:pointer;color:#414958}
+.global-search-result:hover{background:#f5f6fa}.global-search-result-icon{width:30px;height:30px;display:grid;place-items:center;border-radius:8px;background:#f0eff8;color:#8978b4;font-size:15px;flex:none}
+.global-search-result>span:nth-child(2){flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}.global-search-result strong{font-size:13px;font-weight:600}.global-search-result small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#9aa2af;font-size:11px}
+.global-search-footer{padding:11px 18px;border-top:1px solid #edf0f4;color:#a0a7b3;font-size:10px}
