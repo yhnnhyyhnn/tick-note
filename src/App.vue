@@ -134,6 +134,23 @@ const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
 const backupStatus = ref("");
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
+const todayTaskWindow = computed(() => {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  const end = new Date(start);
+  end.setDate(end.getDate() + 1);
+  return { start: Math.floor(start.getTime() / 1000), end: Math.floor(end.getTime() / 1000) };
+});
+const todayTasks = computed(() => {
+  const { start, end } = todayTaskWindow.value;
+  return tasks.value
+    .filter(task => task.due_at !== null && task.due_at >= start && task.due_at < end && task.status !== "cancelled")
+    .sort((a, b) => (a.due_at ?? 0) - (b.due_at ?? 0));
+});
+const todayCompleted = computed(() => todayTasks.value.filter(task => task.status === "completed").length);
+const todayProgress = computed(() => todayTasks.value.length
+  ? Math.round(todayCompleted.value / todayTasks.value.length * 100)
+  : 0);
 const completionEligibleCount = computed(() => tasks.value.filter((task) => task.status !== "cancelled").length);
 const completionRate = computed(() => completionEligibleCount.value
   ? Math.round(completed.value / completionEligibleCount.value * 100)
@@ -164,8 +181,10 @@ const weeklyTrend = computed(() => Array.from({length:7}, (_, index) => {
   const date = new Date();
   date.setHours(0,0,0,0);
   date.setDate(date.getDate() - 6 + index);
+  const nextDate = new Date(date);
+  nextDate.setDate(nextDate.getDate() + 1);
   const start = Math.floor(date.getTime()/1000);
-  const end = start + 86400;
+  const end = Math.floor(nextDate.getTime()/1000);
   return {label: new Intl.DateTimeFormat("zh-CN",{weekday:"short"}).format(date), count: tasks.value.filter((task) => task.completed_at !== null && task.completed_at >= start && task.completed_at < end).length};
 }));
 const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item) => item.count)));
@@ -724,8 +743,9 @@ onBeforeUnmount(() => {
           </div>
           <div class="content-grid">
             <article class="panel task-panel"><div class="panel-heading"><div><h2>今日任务</h2><p>今天值得优先处理的事项</p></div><button class="text-button" @click="activeNav='tasks'">查看全部 →</button></div>
-              <div class="task-progress"><div><strong>{{completed}} / {{tasks.length}}</strong><span>已完成</span></div><div class="progress-track"><i :style="{width:(completed/tasks.length*100)+'%'}"></i></div></div>
-              <label v-for="task in tasks.slice(0, 4)" :key="task.id" class="task-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><time>{{formatDue(task.due_at)}}</time></label>
+              <div class="task-progress"><div><strong>{{todayCompleted}} / {{todayTasks.length}}</strong><span>今日完成</span></div><div class="progress-track"><i :style="{width:todayProgress+'%'}"></i></div></div>
+              <label v-for="task in todayTasks.slice(0, 4)" :key="task.id" class="task-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><time>{{formatDue(task.due_at)}}</time></label>
+              <p v-if="!todayTasks.length" class="dashboard-empty-notes">今天没有安排截止任务，享受一点自由时间吧。</p>
             </article>
             <article class="panel trend-panel"><div class="panel-heading"><div><h2>本周完成趋势</h2><p>任务完成数量</p></div><button class="select-pill">本周⌄</button></div><div class="chart-placeholder"><div v-for="item in weeklyTrend" :key="item.label" class="bar-column"><i :style="{height:Math.max(6,item.count/maxWeeklyCount*100)+'%'}"></i><small>{{item.label}}</small><em>{{item.count}}</em></div></div></article>
           </div>
