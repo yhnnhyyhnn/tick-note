@@ -439,16 +439,18 @@ fn create_reminder(
     let fire_at = due_at.saturating_sub(lead.saturating_mul(60));
     let now = now_unix();
     let id = uuid::Uuid::new_v4().to_string();
-    let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let changed = connection.execute(
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
         "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
         params![due_at, now, task_id],
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Task not found".to_string()); }
-    connection.execute(
+    tx.execute(
         "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', 1, ?7, ?8, ?8)",
         params![id, task_id, if lead > 0 { "before_due" } else { "due_time" }, due_at, lead, recurrence_rule, fire_at, now],
     ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(id)
 }
 
@@ -467,24 +469,41 @@ fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>
     Ok(reminders)
 }
 
+fn resolve_local_datetime(
+    mut local_time: chrono::NaiveDateTime,
+) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::{Duration, LocalResult, TimeZone};
+    for _ in 0..=180 {
+        match chrono::Local.from_local_datetime(&local_time) {
+            LocalResult::Single(value) => return Some(value),
+            LocalResult::Ambiguous(first, second) => {
+                return Some(if first.timestamp() <= second.timestamp() { first } else { second });
+            }
+            LocalResult::None => {
+                // A DST spring-forward gap has no matching wall-clock time.
+                // Move to the first valid local minute instead of disabling the reminder.
+                local_time = local_time.checked_add_signed(Duration::minutes(1))?;
+            }
+        }
+    }
+    None
+}
+
 fn next_recurrence_after(scheduled_at: i64, rule: &str, now: i64) -> Option<i64> {
     use chrono::{Duration, Months, TimeZone};
-    let mut cursor = scheduled_at;
-    for _ in 0..1000 {
-        let local = chrono::Local.timestamp_opt(cursor, 0).single()?;
+    let anchor = chrono::Local.timestamp_opt(scheduled_at, 0).single()?.naive_local();
+
+    // Calculate every occurrence from the original anchor. Repeatedly adding one
+    // month to a clamped date would drift Jan 31 -> Feb 28 -> Mar 28.
+    for occurrence in 1..=1000 {
         let naive = match rule {
-            "daily" => local.naive_local() + Duration::days(1),
-            "weekly" => local.naive_local() + Duration::weeks(1),
-            "monthly" => local.naive_local().checked_add_months(Months::new(1))?,
+            "daily" => anchor.checked_add_signed(Duration::days(occurrence as i64))?,
+            "weekly" => anchor.checked_add_signed(Duration::weeks(occurrence as i64))?,
+            "monthly" => anchor.checked_add_months(Months::new(occurrence))?,
             _ => return None,
         };
-        let next = chrono::Local
-            .from_local_datetime(&naive)
-            .earliest()
-            .or_else(|| chrono::Local.from_local_datetime(&naive).latest())?
-            .timestamp();
+        let next = resolve_local_datetime(naive)?.timestamp();
         if next > now { return Some(next); }
-        cursor = next;
     }
     None
 }
@@ -911,7 +930,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod reminder_tests {
-    use super::next_recurrence_after;
+    use super::{next_recurrence_after, resolve_local_datetime};
+    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
 
     #[test]
     fn daily_recurrence_moves_to_a_future_local_time() {
@@ -929,6 +949,44 @@ mod reminder_tests {
         let next = next_recurrence_after(scheduled_at, "weekly", now)
             .expect("weekly recurrence should produce a future occurrence");
         assert!(next > now);
+    }
+
+    #[test]
+    fn monthly_recurrence_preserves_end_of_month_anchor() {
+        let anchor = NaiveDate::from_ymd_opt(2025, 1, 31)
+            .unwrap()
+            .and_time(NaiveTime::from_hms_opt(9, 30, 0).unwrap());
+        let scheduled_at = chrono::Local
+            .from_local_datetime(&anchor)
+            .single()
+            .expect("anchor should be a valid local time")
+            .timestamp();
+        let february = resolve_local_datetime(
+            anchor.checked_add_months(chrono::Months::new(1)).unwrap()
+        ).unwrap().timestamp();
+        let march = resolve_local_datetime(
+            anchor.checked_add_months(chrono::Months::new(2)).unwrap()
+        ).unwrap().timestamp();
+
+        let next_after_january = next_recurrence_after(scheduled_at, "monthly", scheduled_at)
+            .expect("February occurrence should exist");
+        let next_after_february = next_recurrence_after(scheduled_at, "monthly", february)
+            .expect("March occurrence should exist");
+
+        assert_eq!(next_after_january, february);
+        assert_eq!(next_after_february, march);
+        assert_eq!(
+            chrono::Local.timestamp_opt(march, 0).single().unwrap().day(),
+            31
+        );
+    }
+
+    #[test]
+    fn local_time_resolution_accepts_valid_local_times() {
+        let valid = NaiveDate::from_ymd_opt(2025, 1, 15)
+            .unwrap()
+            .and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        assert!(resolve_local_datetime(valid).is_some());
     }
 
     #[test]
