@@ -145,6 +145,7 @@ fn create_task(
     due_at: Option<i64>,
     priority: Option<i64>,
     note_id: Option<String>,
+    category_id: Option<String>,
 ) -> Result<String, String> {
     let clean_title = title.trim();
     if clean_title.is_empty() { return Err("Task title cannot be empty".to_string()); }
