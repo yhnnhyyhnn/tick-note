@@ -51,6 +51,10 @@ fn create_note_window(
             "INSERT OR IGNORE INTO note_windows (id, note_id, updated_at) VALUES (?1, ?2, ?3)",
             params![uuid::Uuid::new_v4().to_string(), id, now],
         ).map_err(|e| e.to_string())?;
+        connection.execute(
+            "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
+            params![now, id],
+        ).map_err(|e| e.to_string())?;
     }
 
     WebviewWindowBuilder::new(
@@ -403,6 +407,22 @@ fn persist_note_window(window: &tauri::WebviewWindow) {
 }
 
 #[tauri::command]
+fn restore_note_windows(app: &AppHandle) {
+    let note_ids = {
+        let state = app.state::<storage::DbState>();
+        let Ok(connection) = state.0.lock() else { return; };
+        let Ok(mut statement) = connection.prepare(
+            "SELECT n.id FROM notes n JOIN note_windows w ON w.note_id = n.id WHERE n.deleted_at IS NULL AND n.archived_at IS NULL AND w.is_hidden = 0 ORDER BY n.created_at"
+        ) else { return; };
+        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else { return; };
+        rows.filter_map(Result::ok).collect::<Vec<_>>()
+    };
+    for note_id in note_ids {
+        let state = app.state::<storage::DbState>();
+        let _ = create_note_window(app.clone(), state, Some(note_id));
+    }
+}
+
 fn show_management_center(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("manager").ok_or("Management window is not available")?;
     window.show().map_err(|e| e.to_string())?;
@@ -474,6 +494,7 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            restore_note_windows(app.handle());
             start_reminder_scheduler(app.handle().clone());
             Ok(())
         })
@@ -501,6 +522,16 @@ pub fn run() {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
+                        persist_note_window(window);
+                        if let Some(note_id) = window.label().strip_prefix("note-") {
+                            let state = window.state::<storage::DbState>();
+                            if let Ok(connection) = state.0.lock() {
+                                let _ = connection.execute(
+                                    "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+                                    params![now_unix(), note_id],
+                                );
+                            }
+                        }
                         let _ = window.hide();
                     }
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) => persist_note_window(window),
