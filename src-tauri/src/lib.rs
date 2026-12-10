@@ -890,6 +890,10 @@ fn reminder_retry_delay_seconds(attempts_made: i64) -> Option<i64> {
     }
 }
 
+fn next_reminder_retry_at(attempts_made: i64, now: i64) -> Option<i64> {
+    reminder_retry_delay_seconds(attempts_made).map(|delay| now.saturating_add(delay))
+}
+
 fn start_reminder_scheduler(app: AppHandle) {
     std::thread::spawn(move || loop {
         let state = app.state::<storage::DbState>();
@@ -966,8 +970,7 @@ fn start_reminder_scheduler(app: AppHandle) {
 
                 for (execution_id, reminder_id, task_id, title, scheduled_at, attempts_made) in ready {
                     let attempt_count = attempts_made + 1;
-                    let next_attempt_at = reminder_retry_delay_seconds(attempt_count)
-                        .map(|delay| now.saturating_add(delay));
+                    let next_attempt_at = next_reminder_retry_at(attempt_count, now);
                     let _ = tx.execute(
                         "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, updated_at = ?3 WHERE execution_id = ?4",
                         params![attempt_count, next_attempt_at, now, execution_id],
@@ -1009,6 +1012,7 @@ fn start_reminder_scheduler(app: AppHandle) {
                     params![error, now_unix(), notice.execution_id],
                 );
             }
+            let _ = app.emit("reminder-delivery-status", notice.clone());
             if notice.attempt_count == 1 {
                 let _ = app.emit("reminder-fired", notice.clone());
                 show_reminder_popup(&app, &notice);
@@ -1491,7 +1495,10 @@ mod reminder_tests {
 
 #[cfg(test)]
 mod reminder_retry_tests {
-    use super::reminder_retry_delay_seconds;
+    use super::{next_reminder_retry_at, reminder_retry_delay_seconds};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
 
     #[test]
     fn retries_use_bounded_backoff_and_stop_after_three_attempts() {
@@ -1499,6 +1506,91 @@ mod reminder_retry_tests {
         assert_eq!(reminder_retry_delay_seconds(2), Some(30));
         assert_eq!(reminder_retry_delay_seconds(3), None);
         assert_eq!(reminder_retry_delay_seconds(4), None);
+        assert_eq!(next_reminder_retry_at(1, 100), Some(105));
+        assert_eq!(next_reminder_retry_at(2, 100), Some(130));
+        assert_eq!(next_reminder_retry_at(3, 100), None);
+    }
+
+    #[test]
+    fn occurrence_execution_is_idempotent_for_the_same_reminder_time() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Task', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-1', 'task-1', 'due_time', 100, 0, 'local', 1, 100, 1, 1)",
+            [],
+        ).expect("reminder should be inserted");
+
+        let first = connection.execute(
+            "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-1', 'reminder-1', '100', 100, 100, 'pending')",
+            [],
+        ).expect("first occurrence should be inserted");
+        let duplicate = connection.execute(
+            "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-2', 'reminder-1', '100', 100, 100, 'pending')",
+            [],
+        ).expect("duplicate occurrence should be ignored");
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_executions WHERE reminder_id = 'reminder-1' AND occurrence_key = '100'",
+            [], |row| row.get(0),
+        ).expect("execution count should be readable");
+
+        assert_eq!(first, 1);
+        assert_eq!(duplicate, 0);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn terminal_delivery_failure_keeps_retry_state_after_three_attempts() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Task', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-1', 'task-1', 'due_time', 100, 0, 'local', 1, 100, 1, 1)",
+            [],
+        ).expect("reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-1', 'reminder-1', '100', 100, 100, 'pending')",
+            [],
+        ).expect("execution should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+             VALUES ('execution-1', 0, 100, 100)",
+            [],
+        ).expect("delivery state should be inserted");
+
+        for attempt in 1..=3_i64 {
+            connection.execute(
+                "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, last_error = 'notification_delivery_failed', updated_at = 200 WHERE execution_id = 'execution-1'",
+                params![attempt, next_reminder_retry_at(attempt, 200)],
+            ).expect("attempt state should update");
+            if attempt == 3 {
+                connection.execute(
+                    "UPDATE reminder_executions SET delivery_status = 'failed', error_code = 'notification_delivery_failed' WHERE id = 'execution-1'",
+                    [],
+                ).expect("execution should become terminal");
+            }
+        }
+
+        let (attempts, next_attempt): (i64, Option<i64>) = connection.query_row(
+            "SELECT attempt_count, next_attempt_at FROM reminder_delivery_state WHERE execution_id = 'execution-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("retry state should be readable");
+        let status: String = connection.query_row(
+            "SELECT delivery_status FROM reminder_executions WHERE id = 'execution-1'",
+            [], |row| row.get(0),
+        ).expect("delivery status should be readable");
+        assert_eq!(attempts, 3);
+        assert_eq!(next_attempt, None);
+        assert_eq!(status, "failed");
     }
 }
 
