@@ -211,13 +211,52 @@ fn update_task_status(
 }
 
 #[tauri::command]
-fn set_current_window_pin(window: tauri::WebviewWindow, pinned: bool) -> Result<(), String> {
-    window.set_always_on_top(pinned).map_err(|e| e.to_string())
+fn set_current_window_pin(
+    window: tauri::WebviewWindow,
+    db: State<'_, storage::DbState>,
+    pinned: bool,
+) -> Result<(), String> {
+    window.set_always_on_top(pinned).map_err(|e| e.to_string())?;
+    if let Some(note_id) = window.label().strip_prefix("note-") {
+        let connection = db.0.lock().map_err(|e| e.to_string())?;
+        connection.execute(
+            "UPDATE note_windows SET always_on_top = ?1, updated_at = ?2 WHERE note_id = ?3",
+            params![pinned, now_unix(), note_id],
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn hide_current_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.hide().map_err(|e| e.to_string())
+fn hide_current_window(
+    window: tauri::WebviewWindow,
+    db: State<'_, storage::DbState>,
+) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())?;
+    if let Some(note_id) = window.label().strip_prefix("note-") {
+        let connection = db.0.lock().map_err(|e| e.to_string())?;
+        connection.execute(
+            "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+            params![now_unix(), note_id],
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn persist_note_window(window: &tauri::WebviewWindow) {
+    let Some(note_id) = window.label().strip_prefix("note-") else { return; };
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let position = window.outer_position().ok().map(|p| p.to_logical::<f64>(scale));
+    let size = window.outer_size().ok().map(|s| s.to_logical::<f64>(scale));
+    let (x, y) = position.map(|p| (Some(p.x), Some(p.y))).unwrap_or((None, None));
+    let (width, height) = size.map(|s| (s.width, s.height)).unwrap_or((360.0, 300.0));
+    let state = window.state::<storage::DbState>();
+    if let Ok(connection) = state.0.lock() {
+        let _ = connection.execute(
+            "UPDATE note_windows SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5 WHERE note_id = ?6",
+            params![x, y, width, height, now_unix(), note_id],
+        );
+    }
 }
 
 #[tauri::command]
@@ -244,6 +283,8 @@ pub fn run() {
             let menu = Menu::with_items(app, &[&open_item, &new_item, &quit_item])?;
 
             TrayIconBuilder::new()
+                .icon(app.default_window_icon().cloned().expect("Default application icon is configured"))
+                .tooltip("Tick Note")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -283,6 +324,15 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
+                }
+            } else if window.label().starts_with("note-") {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => persist_note_window(window),
+                    _ => {}
                 }
             }
         })
