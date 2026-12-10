@@ -85,3 +85,26 @@
 @media (max-width: 720px) {
   .task-edit-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+.task-filter-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0;
+}
+.task-filter-toolbar input,
+.task-filter-toolbar select {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #e7e9ee);
+  border-radius: 10px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+.task-filter-toolbar input { flex: 1; }
+.task-filter-toolbar span { color: #858b96; font-size: 12px; white-space: nowrap; }
+@media (max-width: 680px) {
+  .task-filter-toolbar { flex-wrap: wrap; }
+  .task-filter-toolbar input { flex-basis: 100%; }
+}
