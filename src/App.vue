@@ -55,7 +55,10 @@ const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
 const backupStatus = ref("");
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
-const completionRate = computed(() => tasks.value.length ? Math.round(completed.value / tasks.value.length * 100) : 0);
+const completionEligibleCount = computed(() => tasks.value.filter((task) => task.status !== "cancelled").length);
+const completionRate = computed(() => completionEligibleCount.value
+  ? Math.round(completed.value / completionEligibleCount.value * 100)
+  : 0);
 const overdueTasks = computed(() => tasks.value.filter((task) => (task.status === "todo" || task.status === "in_progress") && task.due_at !== null && task.due_at < Date.now() / 1000));
 const averageCompletionHours = computed(() => {
   const done = tasks.value.filter((task) => task.status === "completed" && task.completed_at !== null);
@@ -421,7 +424,7 @@ onBeforeUnmount(() => {
         </template>
         <template v-else-if="activeNav==='analytics'">
           <div class="page-heading"><div><div class="date-label">PERSONAL PRODUCTIVITY</div><h1>统计分析</h1><p>通过任务完成情况了解自己的节奏。</p></div></div>
-          <div class="analytics-cards"><article class="stat-card"><span>任务总数</span><strong>{{tasks.length}}</strong><small>当前未归档任务</small></article><article class="stat-card"><span>完成率</span><strong>{{completionRate}}%</strong><small>{{completed}} 项已完成</small></article><article class="stat-card"><span>当前逾期</span><strong>{{overdueTasks.length}}</strong><small>需要关注的任务</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>从创建到完成</small></article></div>
+          <div class="analytics-cards"><article class="stat-card"><span>任务总数</span><strong>{{tasks.length}}</strong><small>当前未归档任务</small></article><article class="stat-card"><span>完成率</span><strong>{{completionRate}}%</strong><small>{{completed}} 项已完成（不含已取消）</small></article><article class="stat-card"><span>当前逾期</span><strong>{{overdueTasks.length}}</strong><small>需要关注的任务</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>从创建到完成</small></article></div>
           <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天完成趋势</h2><p>按任务完成时间统计</p></div></div><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.count}}</strong><i :style="{height:Math.max(5,point.count/maxWeeklyCount*100)+'%'}"></i><small>{{point.label}}</small></div></div></article>
           <article class="panel analytics-summary"><h2>任务状态分布</h2><div v-for="column in boardColumns" :key="column.id" class="distribution-row"><span>{{column.title}}</span><div><i :style="{width:(tasks.length?column.items.length/tasks.length*100:0)+'%'}"></i></div><strong>{{column.items.length}}</strong></div></article>
         </template>
