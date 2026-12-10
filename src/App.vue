@@ -18,6 +18,7 @@ const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
 const reminderNotice = ref("");
+const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
 let unlistenReminder: (() => void) | undefined;
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
@@ -51,6 +52,10 @@ async function loadTasks() {
   try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
   catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
 }
+async function loadDashboardStats() {
+  try { dashboardStats.value = await invoke("get_dashboard_stats"); }
+  catch (error) { console.warn("Dashboard metrics are available in the Tauri desktop runtime", error); }
+}
 async function createTask() {
   const cleanTitle = newTaskTitle.value.trim();
   if (!cleanTitle) return;
@@ -64,13 +69,14 @@ async function createTask() {
     newTaskDue.value = "";
     newTaskLead.value = 0;
     await loadTasks();
+    await loadDashboardStats();
   } catch (error) { console.error("Unable to create task or reminder", error); }
 }
 async function toggleTask(id: string) {
   const task = tasks.value.find((item) => item.id === id);
   if (!task) return;
   const status = task.status === "completed" ? "todo" : "completed";
-  try { await invoke("update_task_status", { id, status }); await loadTasks(); }
+  try { await invoke("update_task_status", { id, status }); await loadTasks(); await loadDashboardStats(); }
   catch (error) { console.error("Unable to update task", error); }
 }
 function formatDue(timestamp: number | null) {
@@ -95,6 +101,7 @@ onMounted(async () => {
   if (!isNoteWindow) {
     await loadNotes();
     await loadTasks();
+    await loadDashboardStats();
     try {
       unlistenReminder = await listen<{title:string;task_id:string}>("reminder-fired", (event) => {
         reminderNotice.value = event.payload.title;
@@ -153,10 +160,10 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
         <template v-if="activeNav==='overview'">
           <div class="page-heading"><div><div class="date-label">PERSONAL WORKSPACE</div><h1>早上好，今天也加油。</h1><p>把注意力留给真正重要的事情。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
           <div class="stats-grid">
-            <article class="stat-card"><div class="stat-top"><span>待完成任务</span><i class="stat-icon blue-bg">☷</i></div><strong>12</strong><small>还有事项等待处理</small></article>
-            <article class="stat-card"><div class="stat-top"><span>即将到期</span><i class="stat-icon amber-bg">◷</i></div><strong>03</strong><small>未来 24 小时内</small></article>
-            <article class="stat-card"><div class="stat-top"><span>已逾期</span><i class="stat-icon rose-bg">!</i></div><strong>02</strong><small>建议优先检查</small></article>
-            <article class="stat-card"><div class="stat-top"><span>本周已完成</span><i class="stat-icon green-bg">✓</i></div><strong>18</strong><small>持续保持好节奏</small></article>
+            <article class="stat-card"><div class="stat-top"><span>待完成任务</span><i class="stat-icon blue-bg">☷</i></div><strong>{{dashboardStats.pending}}</strong><small>还有事项等待处理</small></article>
+            <article class="stat-card"><div class="stat-top"><span>即将到期</span><i class="stat-icon amber-bg">◷</i></div><strong>{{dashboardStats.due_soon}}</strong><small>未来 24 小时内</small></article>
+            <article class="stat-card"><div class="stat-top"><span>已逾期</span><i class="stat-icon rose-bg">!</i></div><strong>{{dashboardStats.overdue}}</strong><small>建议优先检查</small></article>
+            <article class="stat-card"><div class="stat-top"><span>本周已完成</span><i class="stat-icon green-bg">✓</i></div><strong>{{dashboardStats.completed_this_week}}</strong><small>持续保持好节奏</small></article>
           </div>
           <div class="content-grid">
             <article class="panel task-panel"><div class="panel-heading"><div><h2>今日任务</h2><p>今天值得优先处理的事项</p></div><button class="text-button" @click="activeNav='tasks'">查看全部 →</button></div>
