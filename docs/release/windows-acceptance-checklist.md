@@ -50,6 +50,11 @@ Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. R
 
 ## Tasks and reminders
 
+- [ ] Move a desktop note to the recycle bin; verify its visible note window must be hidden (and autosaved) first.
+- [ ] Restore a deleted note and reopen its floating window; verify content, appearance, and window state are retained.
+- [ ] Permanently delete a note and verify it disappears from the recycle bin; linked tasks must remain intact.
+- [ ] Verify a deleted note cannot be reopened from stale note-window actions.
+
 - [ ] Create, rename, and delete tags in Settings; verify deleting a tag leaves tasks intact.
 - [ ] Assign multiple tags to a task, save, restart, and verify tag associations persist in task list and board views.
 - [ ] Verify deleting a tag removes its task associations without deleting task records.

@@ -37,6 +37,9 @@ const activeNav = ref("overview");
 type TaskItem = {id:string;title:string;description:string;status:string;priority:number;category_id:string|null;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
 const tasks = ref<TaskItem[]>([]);
 const deletedTasks = ref<TaskItem[]>([]);
+type NoteListItem = {id:string;title:string;content:string;updated_at:number};
+const deletedNotes = ref<NoteListItem[]>([]);
+const trashTab = ref<"tasks" | "notes">("tasks");
 const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
@@ -174,6 +177,30 @@ async function loadNotes() {
   try { notes.value = await invoke("list_notes"); }
   catch (error) { console.warn("Notes are loaded from SQLite in the Tauri desktop runtime", error); }
 }
+async function loadDeletedNotes() {
+  try { deletedNotes.value = await invoke<NoteListItem[]>("list_deleted_notes"); }
+  catch (error) { backupStatus.value = "便签回收站加载失败：" + String(error); }
+}
+async function moveNoteToTrash(id: string) {
+  if (!window.confirm("便签将移入回收站。若便签窗口仍显示，请先隐藏窗口以保存最新编辑。确定继续吗？")) return;
+  try {
+    await invoke("soft_delete_note", { id });
+    await Promise.all([loadNotes(), loadDeletedNotes()]);
+  } catch (error) { backupStatus.value = String(error); }
+}
+async function restoreNoteFromTrash(id: string) {
+  try {
+    await invoke("restore_note", { id });
+    await Promise.all([loadNotes(), loadDeletedNotes()]);
+  } catch (error) { backupStatus.value = "便签恢复失败：" + String(error); }
+}
+async function permanentlyDeleteNote(id: string) {
+  if (!window.confirm("永久删除后无法恢复，便签内容和关联清单关系也会被删除。确定永久删除吗？")) return;
+  try {
+    await invoke("permanently_delete_note", { id });
+    await loadDeletedNotes();
+  } catch (error) { backupStatus.value = "便签永久删除失败：" + String(error); }
+}
 async function createNote() {
   try {
     await invoke("create_note_window", { noteId: crypto.randomUUID() });
@@ -217,6 +244,9 @@ async function flushPendingNoteSave(): Promise<boolean> {
     return await persistNote();
   }
   return true;
+}
+function handleNoteWindowBlur() {
+  if (isNoteWindow) void flushPendingNoteSave();
 }
 async function hideCurrent() {
   const flushed = await flushPendingNoteSave();
@@ -447,6 +477,7 @@ function markEditing() {
 }
 onMounted(async () => {
   document.body.dataset.surface = isNoteWindow ? "note" : isReminderWindow ? "reminder" : "manager";
+  if (isNoteWindow) window.addEventListener("blur", handleNoteWindowBlur);
   if (isReminderWindow) {
     try {
       const task = await invoke<TaskItem>("get_task", { id: reminderTaskId });
@@ -491,6 +522,7 @@ onMounted(async () => {
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
 onBeforeUnmount(() => {
+  window.removeEventListener("blur", handleNoteWindowBlur);
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -531,7 +563,7 @@ onBeforeUnmount(() => {
         <button :class="{active:activeNav==='notes'}" @click="activeNav='notes'"><span>▤</span> 我的便签</button>
         <button :class="{active:activeNav==='tasks'}" @click="activeNav='tasks'"><span>☷</span> 任务中心</button>
         <button :class="{active:activeNav==='reminders'}" @click="activeNav='reminders'; loadReminders()"><span>◷</span> 提醒管理</button>
-        <button :class="{active:activeNav==='trash'}" @click="activeNav='trash'; loadDeletedTasks()"><span>♲</span> 回收站</button>
+        <button :class="{active:activeNav==='trash'}" @click="activeNav='trash'; trashTab='tasks'; loadDeletedTasks(); loadDeletedNotes()"><span>♲</span> 回收站</button>
         <button :class="{active:activeNav==='calendar'}" @click="activeNav='calendar'"><span>▦</span> 日历视图</button>
         <button :class="{active:activeNav==='analytics'}" @click="activeNav='analytics'"><span>⌁</span> 统计分析</button>
       </nav>
@@ -563,8 +595,9 @@ onBeforeUnmount(() => {
         <template v-else-if="activeNav==='notes'">
           <div class="page-heading"><div><div class="date-label">YOUR PERSONAL NOTES</div><h1>我的便签</h1><p>所有桌面便签都在这里集中管理。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
           <div class="notes-toolbar"><input v-model="noteSearch" class="notes-search" placeholder="搜索便签标题或内容…" /><span>{{ filteredNotes.length }} 张便签</span></div>
-          <div v-if="filteredNotes.length" class="managed-note-grid"><button v-for="note in filteredNotes" :key="note.id" class="managed-note" @click="openNoteWindow(note.id)"><strong>{{ note.title || "未命名便签" }}</strong><p>{{ note.content || "暂无内容" }}</p><small>更新于 {{ new Date(note.updated_at * 1000).toLocaleString() }}</small></button></div>
+          <div v-if="filteredNotes.length" class="managed-note-grid"><div v-for="note in filteredNotes" :key="note.id" class="managed-note-wrap"><button class="managed-note" @click="openNoteWindow(note.id)"><strong>{{ note.title || "未命名便签" }}</strong><p>{{ note.content || "暂无内容" }}</p><small>更新于 {{ new Date(note.updated_at * 1000).toLocaleString() }}</small></button><button class="note-trash-action" @click.stop="moveNoteToTrash(note.id)">移入回收站</button></div></div>
           <article v-else class="panel placeholder-panel"><div class="placeholder-icon">▤</div><h2>{{ noteSearch ? "没有找到匹配的便签" : "还没有便签" }}</h2><p>{{ noteSearch ? "尝试更换搜索关键词。" : "创建第一张桌面便签，随时记录灵感和任务。" }}</p><button class="primary-button" @click="createNote">创建第一张便签</button></article>
+          <p v-if="backupStatus" class="backup-status">{{backupStatus}}</p>
         </template>
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
@@ -624,8 +657,9 @@ onBeforeUnmount(() => {
           </article>
         </template>
         <template v-else-if="activeNav==='trash'">
-          <div class="page-heading"><div><div class="date-label">RECYCLE BIN</div><h1>回收站</h1><p>删除的任务会保留在这里，可恢复或永久删除。</p></div><button class="secondary-button" @click="loadDeletedTasks">刷新</button></div>
-          <article class="panel task-list-panel">
+          <div class="page-heading"><div><div class="date-label">RECYCLE BIN</div><h1>回收站</h1><p>任务和便签移入回收站后可恢复，也可永久删除。</p></div><button class="secondary-button" @click="trashTab==='tasks' ? loadDeletedTasks() : loadDeletedNotes()">刷新</button></div>
+          <div class="view-switch trash-tabs"><button :class="{active:trashTab==='tasks'}" @click="trashTab='tasks'">任务（{{deletedTasks.length}}）</button><button :class="{active:trashTab==='notes'}" @click="trashTab='notes'">便签（{{deletedNotes.length}}）</button></div>
+          <article v-if="trashTab==='tasks'" class="panel task-list-panel">
             <div class="panel-heading"><div><h2>已删除任务</h2><p>{{deletedTasks.length}} 项任务</p></div></div>
             <div v-if="deletedTasks.length">
               <div v-for="task in deletedTasks" :key="task.id" class="task-row trash-task-row">
@@ -634,8 +668,20 @@ onBeforeUnmount(() => {
                 <button class="text-button task-trash-button" @click="permanentlyDeleteTask(task.id)">永久删除</button>
               </div>
             </div>
-            <div v-else class="empty-tasks">回收站是空的。</div>
+            <div v-else class="empty-tasks">没有已删除任务。</div>
           </article>
+          <article v-else class="panel task-list-panel">
+            <div class="panel-heading"><div><h2>已删除便签</h2><p>{{deletedNotes.length}} 张便签</p></div></div>
+            <div v-if="deletedNotes.length">
+              <div v-for="note in deletedNotes" :key="note.id" class="task-row trash-task-row">
+                <span class="task-text">{{note.title || "未命名便签"}}</span>
+                <button class="text-button" @click="restoreNoteFromTrash(note.id)">恢复</button>
+                <button class="text-button task-trash-button" @click="permanentlyDeleteNote(note.id)">永久删除</button>
+              </div>
+            </div>
+            <div v-else class="empty-tasks">没有已删除便签。</div>
+          </article>
+          <p v-if="backupStatus" class="backup-status">{{backupStatus}}</p>
         </template>
         <template v-else-if="activeNav==='calendar'">
           <div class="page-heading"><div><div class="date-label">DEADLINE CALENDAR</div><h1>日历视图</h1><p>按截止日期查看任务安排。</p></div><div class="calendar-month-nav"><button @click="changeMonth(-1)">‹</button><strong>{{calendarTitle}}</strong><button @click="changeMonth(1)">›</button><button class="today-button" @click="calendarDate=new Date()">今天</button></div></div>

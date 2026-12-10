@@ -41,6 +41,11 @@ fn create_note_window(
             "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
             params![id, now],
         ).map_err(|e| e.to_string())?;
+        let active: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL)",
+            params![id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !active { return Err("便签已归档或已移入回收站".to_string()); }
         connection.execute(
             "INSERT OR IGNORE INTO note_windows (id, note_id, updated_at) VALUES (?1, ?2, ?3)",
             params![uuid::Uuid::new_v4().to_string(), id, now],
@@ -155,6 +160,88 @@ fn list_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String
         notes.push(row.map_err(|e| e.to_string())?);
     }
     Ok(notes)
+}
+
+
+
+#[tauri::command]
+fn soft_delete_note(
+    app: AppHandle,
+    db: State<'_, storage::DbState>,
+    id: String,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(&format!("note-{id}")) {
+        if window.is_visible().map_err(|e| e.to_string())? {
+            return Err("请先在便签窗口隐藏便签。隐藏前会自动保存最新内容，再移入回收站。".to_string());
+        }
+    }
+    let now = now_unix();
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
+        "UPDATE notes SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("便签不存在或已在回收站".to_string()); }
+    tx.execute(
+        "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_deleted_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at FROM notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(NoteRecord {
+        id: row.get(0)?, title: row.get(1)?, content: row.get(2)?,
+        note_type: row.get(3)?, color_theme: row.get(4)?, opacity: row.get(5)?,
+        font_size: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+    })).map_err(|e| e.to_string())?;
+    let mut notes = Vec::new();
+    for row in rows { notes.push(row.map_err(|e| e.to_string())?); }
+    Ok(notes)
+}
+
+#[tauri::command]
+fn restore_note(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let now = now_unix();
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE notes SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("回收站中未找到该便签".to_string()); }
+    connection.execute(
+        "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn permanently_delete_note(
+    app: AppHandle,
+    db: State<'_, storage::DbState>,
+    id: String,
+) -> Result<(), String> {
+    let label = format!("note-{id}");
+    if let Some(window) = app.get_webview_window(&label) {
+        if window.is_visible().map_err(|e| e.to_string())? {
+            return Err("便签窗口仍处于显示状态，请先隐藏便签再永久删除。".to_string());
+        }
+        window.destroy().map_err(|e| e.to_string())?;
+    }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "DELETE FROM notes WHERE id = ?1 AND deleted_at IS NOT NULL",
+        params![id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("回收站中未找到该便签".to_string()); }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1112,6 +1199,10 @@ pub fn run() {
             save_note,
             update_note_appearance,
             list_notes,
+            soft_delete_note,
+            list_deleted_notes,
+            restore_note,
+            permanently_delete_note,
             get_note_window_state,
             set_note_display_mode,
             create_task,
