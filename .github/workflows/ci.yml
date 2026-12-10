@@ -2,7 +2,8 @@ name: CI
 
 concurrency:
   group: tick-note-ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded pull-request checks, but never interrupt a main-branch release build.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   push:
