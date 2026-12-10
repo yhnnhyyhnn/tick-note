@@ -977,8 +977,10 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
     if version != 1 { return Err(format!("Unsupported backup schema version: {version}")); }
 
     let mut destination = db.0.lock().map_err(|e| e.to_string())?;
-    let backup = rusqlite::backup::Backup::new(&source, &mut *destination).map_err(|e| e.to_string())?;
-    backup.run_to_completion(5, std::time::Duration::from_millis(250), None).map_err(|e| e.to_string())?;
+    {
+        let backup = rusqlite::backup::Backup::new(&source, &mut *destination).map_err(|e| e.to_string())?;
+        backup.run_to_completion(5, std::time::Duration::from_millis(250), None).map_err(|e| e.to_string())?;
+    }
     drop(destination);
 
     // Existing hidden note webviews still hold their pre-restore content in memory.
