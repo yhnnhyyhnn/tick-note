@@ -861,7 +861,7 @@ fn create_snooze_execution(
         return Err("Unsupported snooze interval".to_string());
     }
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let (reminder_id, task_id, delivery_status, enabled, task_status, deleted_at): (String, String, String, bool, String, Option<i64>) =
+    let (reminder_id, delivery_status, enabled, task_status, deleted_at): (String, String, bool, String, Option<i64>) =
         tx.query_row(
             "SELECT e.reminder_id, r.task_id, e.delivery_status, r.is_enabled, t.status, t.deleted_at
              FROM reminder_executions e
@@ -869,7 +869,7 @@ fn create_snooze_execution(
              JOIN tasks t ON t.id = r.task_id
              WHERE e.id = ?1",
             params![source_execution_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| Ok((row.get(0)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         ).map_err(|_| "Reminder occurrence not found".to_string())?;
     if !enabled || deleted_at.is_some() || !["todo", "in_progress"].contains(&task_status.as_str()) {
         return Err("Snooze is unavailable for paused reminders or inactive tasks".to_string());
@@ -1811,3 +1811,113 @@ mod backup_restore_tests {
     }
 }
 
+
+#[cfg(test)]
+mod reminder_snooze_tests {
+    use super::create_snooze_execution;
+    use crate::storage;
+    use std::path::Path;
+
+    fn seeded_database() -> rusqlite::Connection {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('task-1', 'Snooze me', 'todo', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-1', 'task-1', 'recurring', 1000, 0, 'daily', 'local', 1, 1000, 1, 1)",
+            [],
+        ).expect("recurring reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('source-1', 'reminder-1', '1000', 1000, 1000, 'delivered')",
+            [],
+        ).expect("source occurrence should be inserted");
+        connection
+    }
+
+    #[test]
+    fn snoozing_creates_independent_occurrence_without_shifting_recurrence() {
+        let mut connection = seeded_database();
+        let next_fire_before: i64 = connection.query_row(
+            "SELECT next_fire_at FROM reminders WHERE id = 'reminder-1'", [], |row| row.get(0),
+        ).expect("next recurrence should be readable");
+
+        let scheduled = create_snooze_execution(&mut connection, "source-1", 15, 2_000)
+            .expect("valid snooze should be created");
+        let next_fire_after: i64 = connection.query_row(
+            "SELECT next_fire_at FROM reminders WHERE id = 'reminder-1'", [], |row| row.get(0),
+        ).expect("next recurrence should remain readable");
+        let (status, delay): (String, i64) = connection.query_row(
+            "SELECT s.status, e.scheduled_at FROM reminder_snoozes s
+             JOIN reminder_executions e ON e.id = s.snoozed_execution_id
+             WHERE s.source_execution_id = 'source-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("snooze should be persisted");
+
+        assert_eq!(scheduled, 2_900);
+        assert_eq!(delay, scheduled);
+        assert_eq!(status, "pending");
+        assert_eq!(next_fire_after, next_fire_before, "snooze must not move the recurring schedule");
+    }
+
+    #[test]
+    fn duplicate_active_snooze_is_rejected_and_invalid_interval_is_rejected() {
+        let mut connection = seeded_database();
+        create_snooze_execution(&mut connection, "source-1", 5, 2_000)
+            .expect("first snooze should be created");
+        let duplicate = create_snooze_execution(&mut connection, "source-1", 15, 2_001)
+            .expect_err("second active snooze for the same occurrence must be rejected");
+        let invalid = create_snooze_execution(&mut connection, "source-1", 7, 2_002)
+            .expect_err("unsupported interval must be rejected");
+
+        assert!(duplicate.contains("already has an active snooze"));
+        assert!(invalid.contains("Unsupported snooze interval"));
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_snoozes WHERE source_execution_id = 'source-1' AND status = 'pending'",
+            [], |row| row.get(0),
+        ).expect("active snooze count should be readable");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn snooze_is_rejected_for_inactive_tasks_and_paused_reminders() {
+        let mut connection = seeded_database();
+        connection.execute("UPDATE tasks SET status = 'completed' WHERE id = 'task-1'", [])
+            .expect("task should complete");
+        let inactive = create_snooze_execution(&mut connection, "source-1", 5, 2_000)
+            .expect_err("completed task cannot be snoozed");
+        assert!(inactive.contains("inactive tasks"));
+
+        connection.execute("UPDATE tasks SET status = 'todo' WHERE id = 'task-1'", [])
+            .expect("task should reactivate");
+        connection.execute("UPDATE reminders SET is_enabled = 0 WHERE id = 'reminder-1'", [])
+            .expect("reminder should pause");
+        let paused = create_snooze_execution(&mut connection, "source-1", 5, 2_000)
+            .expect_err("paused reminder cannot be snoozed");
+        assert!(paused.contains("paused reminders"));
+    }
+
+    #[test]
+    fn snoozing_pending_delivery_cancels_the_original_retry() {
+        let mut connection = seeded_database();
+        connection.execute(
+            "UPDATE reminder_executions SET delivery_status = 'pending' WHERE id = 'source-1'", [],
+        ).expect("source should become pending");
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+             VALUES ('source-1', 1, 2_000, 2_000)", [],
+        ).expect("source retry state should be inserted");
+
+        create_snooze_execution(&mut connection, "source-1", 15, 2_000)
+            .expect("pending delivery can be snoozed");
+        let (status, next_attempt): (String, Option<i64>) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at FROM reminder_executions e
+             JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.id = 'source-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("source retry should be readable");
+        assert_eq!(status, "skipped");
+        assert_eq!(next_attempt, None);
+    }
+}
