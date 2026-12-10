@@ -509,6 +509,44 @@ fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>
     Ok(reminders)
 }
 
+#[tauri::command]
+fn set_reminder_enabled(
+    db: State<'_, storage::DbState>,
+    id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let now = now_unix();
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    if enabled {
+        let (next_fire_at, status, deleted_at): (Option<i64>, String, Option<i64>) = connection.query_row(
+            "SELECT r.next_fire_at, t.status, t.deleted_at FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).map_err(|_| "Reminder not found".to_string())?;
+        if deleted_at.is_some() || status == "completed" || status == "cancelled" {
+            return Err("Cannot enable reminders for deleted, completed, or cancelled tasks".to_string());
+        }
+        if next_fire_at.map(|value| value <= now).unwrap_or(true) {
+            return Err("This reminder has no future occurrence; update the task due date first".to_string());
+        }
+    }
+    let changed = connection.execute(
+        "UPDATE reminders SET is_enabled = ?1, updated_at = ?2 WHERE id = ?3",
+        params![enabled, now, id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Reminder not found".to_string()); }
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_reminder(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute("DELETE FROM reminders WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Reminder not found".to_string()); }
+    Ok(())
+}
+
 fn resolve_local_datetime(
     mut local_time: chrono::NaiveDateTime,
 ) -> Option<chrono::DateTime<chrono::Local>> {
@@ -933,6 +971,8 @@ pub fn run() {
             get_dashboard_stats,
             create_reminder,
             list_reminders,
+            set_reminder_enabled,
+            delete_reminder,
             backup_database,
             restore_database,
             get_autostart_enabled,
