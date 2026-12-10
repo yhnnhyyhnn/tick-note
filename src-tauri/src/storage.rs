@@ -4,11 +4,30 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
+    let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "Unsupported database schema version: {version}"
+        )));
+    }
+    if version < 1 {
+        connection.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+        version = 1;
+    }
+    if version < 2 {
+        connection.execute_batch(include_str!("../migrations/0002_reminder_delivery_state.sql"))?;
+    }
+    Ok(())
+}
+
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+    migrate(&connection)?;
     Ok(connection)
 }
 
@@ -17,6 +36,41 @@ mod tests {
     use super::*;
 
 
+
+    #[test]
+    fn upgrades_existing_v1_database_without_losing_data() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .expect("v1 schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('legacy-task', 'Keep this task', 1, 1)",
+            [],
+        ).expect("legacy row should be inserted");
+
+        migrate(&connection).expect("v1 database should migrate");
+        migrate(&connection).expect("migration should be idempotent");
+
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("schema version should be readable");
+        let title: String = connection.query_row(
+            "SELECT title FROM tasks WHERE id = 'legacy-task'", [], |row| row.get(0),
+        ).expect("legacy row should remain");
+        let table_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'reminder_delivery_state'",
+            [], |row| row.get(0),
+        ).expect("migration table should be queryable");
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(title, "Keep this task");
+        assert_eq!(table_count, 1);
+    }
+
+    #[test]
+    fn rejects_database_from_a_newer_schema_version() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .expect("schema version should be set");
+        assert!(migrate(&connection).is_err());
+    }
 
     #[test]
     fn deleting_a_note_cascades_window_and_note_links_but_not_tasks() {
@@ -63,7 +117,7 @@ mod tests {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("schema version should be readable");
-        assert_eq!(version, 1);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
     }
 
 
