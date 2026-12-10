@@ -2,6 +2,8 @@ mod storage;
 
 use rusqlite::params;
 use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Serialize)]
@@ -143,6 +145,34 @@ pub fn run() {
             let connection = storage::open(&app_data_dir.join("tick-note.sqlite"))
                 .expect("Unable to initialize Tick Note database");
             app.manage(storage::DbState(std::sync::Mutex::new(connection)));
+
+            let open_item = MenuItem::with_id(app, "open", "打开管理中心", true, None::<&str>)?;
+            let new_item = MenuItem::with_id(app, "new-note", "新建便签", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "退出 Tick Note", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &new_item, &quit_item])?;
+
+            TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => { let _ = show_management_center(app.clone()); }
+                    "new-note" => {
+                        let state = app.state::<storage::DbState>();
+                        let _ = create_note_window(app.clone(), state, None);
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event {
+                        let _ = show_management_center(tray.app_handle().clone());
+                    }
+                })
+                .build(app)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
