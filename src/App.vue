@@ -23,6 +23,8 @@ const reminderNotice = ref("");
 const reminderTaskTitle = ref("正在加载任务…");
 const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
 let unlistenReminder: (() => void) | undefined;
+let unlistenNavigateTask: (() => void) | undefined;
+const selectedTaskId = ref("");
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
@@ -126,6 +128,10 @@ onMounted(async () => {
       unlistenReminder = await listen<{title:string;task_id:string}>("reminder-fired", (event) => {
         reminderNotice.value = event.payload.title;
       });
+      unlistenNavigateTask = await listen<string>("navigate-task", (event) => {
+        selectedTaskId.value = event.payload;
+        activeNav.value = "tasks";
+      });
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
@@ -137,7 +143,7 @@ onMounted(async () => {
   }
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
-onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); unlistenReminder?.(); });
+onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); unlistenReminder?.(); unlistenNavigateTask?.(); });
 </script>
 
 <template>
@@ -206,7 +212,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div></div>
           <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><button class="primary-button" type="submit">添加任务</button></form>
           <article class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
-            <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
+            <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
           </article>
         </template>
