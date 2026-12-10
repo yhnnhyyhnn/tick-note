@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test:analytics": "tsc src/analytics.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck && node -e 'require(\"fs\").renameSync(\".test-build/analytics.js\", \".test-build/analytics.cjs\")' && node --test tests/analytics.test.cjs",
+    "test:analytics": "tsc src/analytics.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck && node -e \"require('fs').writeFileSync('.test-build/package.json', JSON.stringify({type:'commonjs'}))\" && node --test tests/analytics.test.cjs",
     "build": "npm run test:analytics && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
