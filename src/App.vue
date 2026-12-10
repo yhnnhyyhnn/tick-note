@@ -154,7 +154,8 @@ const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item
 const boardColumns = computed(() => [
   {id:"todo",title:"待办",items:filteredTasks.value.filter((task)=>task.status==="todo")},
   {id:"in_progress",title:"进行中",items:filteredTasks.value.filter((task)=>task.status==="in_progress")},
-  {id:"completed",title:"已完成",items:filteredTasks.value.filter((task)=>task.status==="completed")}
+  {id:"completed",title:"已完成",items:filteredTasks.value.filter((task)=>task.status==="completed")},
+  {id:"cancelled",title:"已取消",items:filteredTasks.value.filter((task)=>task.status==="cancelled")}
 ]);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
