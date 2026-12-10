@@ -127,6 +127,14 @@ async function togglePin() {
   try { await invoke("set_current_window_pin", { pinned: pinned.value }); }
   catch (error) { console.warn("Pin preview only", error); }
 }
+async function toggleCompact() {
+  compact.value = !compact.value;
+  try {
+    await invoke("set_note_display_mode", { id: noteId, displayMode: compact.value ? "compact" : "normal" });
+  } catch (error) {
+    console.warn("Unable to persist note display mode", error);
+  }
+}
 async function hideCurrent() {
   try { await invoke("hide_current_window"); } catch { window.close(); }
 }
@@ -285,6 +293,13 @@ onMounted(async () => {
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
+    try {
+      const windowState = await invoke<{always_on_top:boolean;display_mode:string}>("get_note_window_state", { id: noteId });
+      pinned.value = windowState.always_on_top;
+      compact.value = windowState.display_mode === "compact";
+    } catch (error) {
+      console.warn("Note window state is available in the Tauri desktop runtime", error);
+    }
     await loadNoteTasks();
     try {
       const records = await invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes");
@@ -307,7 +322,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
     <header class="note-toolbar" data-tauri-drag-region>
       <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="theme-controls"><button v-for="theme in noteThemes" :key="theme.id" class="theme-swatch" :title="theme.label" :style="{background:theme.color}" :class="{selected:noteTheme===theme.id}" @click="setNoteTheme(theme.id)"></button></div><input v-model.number="noteOpacity" class="opacity-control" type="range" min="0.25" max="1" step="0.05" aria-label="便签透明度" @change="persistAppearance"/><div class="toolbar-spacer"></div>
       <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
-      <button class="icon-button" title="迷你模式" @click="compact = !compact">↕</button>
+      <button class="icon-button" title="迷你模式" @click="toggleCompact">↕</button>
       <button class="icon-button" title="隐藏便签" @click="hideCurrent">×</button>
     </header>
     <section class="note-content">
