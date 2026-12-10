@@ -674,7 +674,7 @@ pub fn run() {
                                     "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
                                     params![now_unix(), note_id],
                                 );
-                            }
+                            };
                         }
                         let _ = window.hide();
                     }
