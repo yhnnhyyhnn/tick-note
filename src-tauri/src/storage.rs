@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -19,6 +19,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 2 {
         connection.execute_batch(include_str!("../migrations/0002_reminder_delivery_state.sql"))?;
+        version = 2;
+    }
+    if version < 3 {
+        connection.execute_batch(include_str!("../migrations/0003_reminder_snooze.sql"))?;
     }
     Ok(())
 }
@@ -59,9 +63,14 @@ mod tests {
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'reminder_delivery_state'",
             [], |row| row.get(0),
         ).expect("migration table should be queryable");
+        let snooze_table_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'reminder_snoozes'",
+            [], |row| row.get(0),
+        ).expect("snooze table should be queryable");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert_eq!(title, "Keep this task");
         assert_eq!(table_count, 1);
+        assert_eq!(snooze_table_count, 1);
     }
 
     #[test]
