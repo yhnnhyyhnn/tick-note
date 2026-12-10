@@ -39,6 +39,10 @@ Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. R
 
 ## Tasks and reminders
 
+- [ ] Create, edit, and save a task title, description, status, priority, category, and due date; restart and verify persistence.
+- [ ] Search tasks by title and description; combine search with each status filter in list and board views.
+- [ ] Move a task to the recycle bin, verify its reminders stop, restore it, and verify it returns to the active list.
+- [ ] Permanently delete a task from the recycle bin and verify it cannot be restored.
 - [ ] Create a task with a one-time reminder and verify delivery.
 - [ ] Create daily, weekly, and monthly reminders and verify the next occurrence.
 - [ ] Test a monthly reminder anchored on the 29th, 30th, and 31st.
