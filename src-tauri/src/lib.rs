@@ -451,7 +451,7 @@ fn hide_current_window(
     Ok(())
 }
 
-fn persist_note_window(window: &tauri::WebviewWindow) {
+fn persist_note_window(window: &tauri::Window) {
     let Some(note_id) = window.label().strip_prefix("note-") else { return; };
     let scale = window.scale_factor().unwrap_or(1.0);
     let position = window.outer_position().ok().map(|p| p.to_logical::<f64>(scale));
@@ -464,10 +464,9 @@ fn persist_note_window(window: &tauri::WebviewWindow) {
             "UPDATE note_windows SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5 WHERE note_id = ?6",
             params![x, y, width, height, now_unix(), note_id],
         );
-    }
+    };
 }
 
-#[tauri::command]
 fn restore_note_windows(app: &AppHandle) {
     let note_ids = {
         let state = app.state::<storage::DbState>();
@@ -484,6 +483,7 @@ fn restore_note_windows(app: &AppHandle) {
     }
 }
 
+#[tauri::command]
 fn show_management_center(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("manager").ok_or("Management window is not available")?;
     window.show().map_err(|e| e.to_string())?;
