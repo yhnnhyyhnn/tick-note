@@ -33,7 +33,7 @@ fn create_note_window(
     note_id: Option<String>,
 ) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let label = format!("note-{}", id.replace('-', ""));
+    let label = format!("note-{id}");
     if let Some(existing) = app.get_webview_window(&label) {
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
@@ -75,6 +75,27 @@ fn create_note_window(
     .map_err(|e| e.to_string())?;
 
     Ok(label)
+}
+
+#[tauri::command]
+fn update_note_appearance(
+    db: State<'_, storage::DbState>,
+    id: String,
+    color_theme: String,
+    opacity: f64,
+    font_size: i64,
+) -> Result<(), String> {
+    let allowed_themes = ["cream", "mint", "blue", "lilac", "coral", "dark"];
+    if !allowed_themes.contains(&color_theme.as_str()) { return Err("Unsupported note theme".to_string()); }
+    if !(0.25..=1.0).contains(&opacity) { return Err("Opacity must be between 0.25 and 1.0".to_string()); }
+    if !(10..=28).contains(&font_size) { return Err("Font size must be between 10 and 28".to_string()); }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE notes SET color_theme = ?1, opacity = ?2, font_size = ?3, updated_at = ?4 WHERE id = ?5 AND deleted_at IS NULL",
+        params![color_theme, opacity, font_size, now_unix(), id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Note not found".to_string()); }
+    Ok(())
 }
 
 #[tauri::command]
@@ -129,6 +150,7 @@ struct TaskRecord {
     description: String,
     status: String,
     priority: i64,
+    category_id: Option<String>,
     due_at: Option<i64>,
     completed_at: Option<i64>,
     created_at: i64,
@@ -143,6 +165,7 @@ fn create_task(
     due_at: Option<i64>,
     priority: Option<i64>,
     note_id: Option<String>,
+    category_id: Option<String>,
 ) -> Result<String, String> {
     let clean_title = title.trim();
     if clean_title.is_empty() { return Err("Task title cannot be empty".to_string()); }
@@ -152,8 +175,8 @@ fn create_task(
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO tasks (id, title, description, status, priority, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'todo', ?4, ?5, ?6, ?6)",
-        params![id, clean_title, description.unwrap_or_default(), priority.unwrap_or(2).clamp(1, 4), due_at, now],
+        "INSERT INTO tasks (id, title, description, status, priority, category_id, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'todo', ?4, ?5, ?6, ?7, ?7)",
+        params![id, clean_title, description.unwrap_or_default(), priority.unwrap_or(2).clamp(1, 4), category_id, due_at, now],
     ).map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'created', ?3, '{}')",
@@ -164,6 +187,8 @@ fn create_task(
             "INSERT OR IGNORE INTO note_tasks (note_id, task_id, sort_order) VALUES (?1, ?2, 0)",
             params![note_id, id],
         ).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE notes SET note_type = 'checklist', updated_at = ?1 WHERE id = ?2", params![now, note_id])
+            .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(id)
@@ -173,26 +198,42 @@ fn create_task(
 fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     connection.query_row(
-        "SELECT id, title, description, status, priority, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+        "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
         params![id],
         |row| Ok(TaskRecord {
             id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
-            status: row.get(3)?, priority: row.get(4)?, due_at: row.get(5)?,
-            completed_at: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+            status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+            due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
         }),
     ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_note_tasks(db: State<'_, storage::DbState>, note_id: String) -> Result<Vec<TaskRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT t.id, t.title, t.description, t.status, t.priority, t.category_id, t.due_at, t.completed_at, t.created_at, t.updated_at FROM tasks t JOIN note_tasks nt ON nt.task_id = t.id WHERE nt.note_id = ?1 AND t.deleted_at IS NULL ORDER BY nt.sort_order, t.created_at"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map(params![note_id], |row| Ok(TaskRecord {
+        id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
+        status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+        due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
+    })).map_err(|e| e.to_string())?;
+    let mut tasks = Vec::new();
+    for row in rows { tasks.push(row.map_err(|e| e.to_string())?); }
+    Ok(tasks)
 }
 
 #[tauri::command]
 fn list_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT id, title, description, status, priority, due_at, completed_at, created_at, updated_at FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, due_at IS NULL, due_at ASC, created_at DESC"
+        "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, due_at IS NULL, due_at ASC, created_at DESC"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(TaskRecord {
         id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
-        status: row.get(3)?, priority: row.get(4)?, due_at: row.get(5)?,
-        completed_at: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+        status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+        due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
     })).map_err(|e| e.to_string())?;
     let mut tasks = Vec::new();
     for row in rows { tasks.push(row.map_err(|e| e.to_string())?); }
@@ -226,6 +267,48 @@ fn update_task_status(
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct CategoryRecord {
+    id: String,
+    name: String,
+    color: String,
+    sort_order: i64,
+}
+
+#[tauri::command]
+fn list_categories(db: State<'_, storage::DbState>) -> Result<Vec<CategoryRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare("SELECT id, name, color, sort_order FROM categories ORDER BY sort_order, name")
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(CategoryRecord {
+        id: row.get(0)?, name: row.get(1)?, color: row.get(2)?, sort_order: row.get(3)?,
+    })).map_err(|e| e.to_string())?;
+    let mut categories = Vec::new();
+    for row in rows { categories.push(row.map_err(|e| e.to_string())?); }
+    Ok(categories)
+}
+
+#[tauri::command]
+fn create_category(db: State<'_, storage::DbState>, name: String, color: Option<String>) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 60 { return Err("分类名称必须为 1 到 60 个字符".to_string()); }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.execute(
+        "INSERT INTO categories (id, name, color, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+        params![id, name, color.unwrap_or_else(|| "#7895cf".to_string()), now],
+    ).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn delete_category(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.execute("DELETE FROM categories WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -419,6 +502,75 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
 }
 
 #[tauri::command]
+fn backup_database(db: State<'_, storage::DbState>, destination: String) -> Result<(), String> {
+    let path = std::path::PathBuf::from(destination);
+    if path == db.1 { return Err("Backup destination cannot be the live database".to_string()); }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if path.exists() { std::fs::remove_file(&path).map_err(|e| e.to_string())?; }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let destination = path.to_string_lossy().to_string();
+    connection.execute("VACUUM INTO ?1", params![destination]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn restore_database(db: State<'_, storage::DbState>, source_path: String) -> Result<(), String> {
+    let path = std::path::PathBuf::from(source_path);
+    if !path.is_file() { return Err("Backup file does not exist".to_string()); }
+    if path == db.1 { return Err("Cannot restore from the active database file".to_string()); }
+    let source = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+    let integrity: String = source.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if integrity != "ok" { return Err(format!("Backup integrity check failed: {integrity}")); }
+    let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if version != 1 { return Err(format!("Unsupported backup schema version: {version}")); }
+
+    let mut destination = db.0.lock().map_err(|e| e.to_string())?;
+    let backup = rusqlite::backup::Backup::new(&source, &mut *destination).map_err(|e| e.to_string())?;
+    backup.run_to_completion(5, std::time::Duration::from_millis(250), None).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let key = current_user.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    match key {
+        Ok(key) => Ok(key.get_value::<String, _>("Tick Note").is_ok()),
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> { Ok(false) }
+
+#[cfg(windows)]
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = current_user.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run").map_err(|e| e.to_string())?;
+    if enabled {
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = format!("\"{}\" --background", executable.display());
+        key.set_value("Tick Note", &command).map_err(|e| e.to_string())?;
+    } else {
+        let _ = key.delete_value("Tick Note");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn set_autostart_enabled(_enabled: bool) -> Result<(), String> {
+    Err("Automatic startup is only supported on Windows".to_string())
+}
+
+#[tauri::command]
 fn set_current_window_pin(
     window: tauri::WebviewWindow,
     db: State<'_, storage::DbState>,
@@ -483,6 +635,35 @@ fn restore_note_windows(app: &AppHandle) {
     }
 }
 
+fn show_tasks_center(app: AppHandle) -> Result<(), String> {
+    show_management_center(app.clone())?;
+    app.emit("navigate-task", ()).map_err(|e| e.to_string())
+}
+
+fn show_settings_center(app: AppHandle) -> Result<(), String> {
+    show_management_center(app.clone())?;
+    app.emit("navigate-settings", ()).map_err(|e| e.to_string())
+}
+
+fn toggle_all_note_windows(app: &AppHandle) {
+    let windows: Vec<_> = app.webview_windows().into_values()
+        .filter(|window| window.label().starts_with("note-"))
+        .collect();
+    let should_hide = windows.iter().any(|window| window.is_visible().unwrap_or(false));
+    for window in windows {
+        if should_hide { let _ = window.hide(); } else { let _ = window.show(); }
+        if let Some(note_id) = window.label().strip_prefix("note-") {
+            let state = app.state::<storage::DbState>();
+            if let Ok(connection) = state.0.lock() {
+                let _ = connection.execute(
+                    "UPDATE note_windows SET is_hidden = ?1, updated_at = ?2 WHERE note_id = ?3",
+                    params![should_hide, now_unix(), note_id],
+                );
+            };
+        }
+    }
+}
+
 #[tauri::command]
 fn show_management_center(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("manager").ok_or("Management window is not available")?;
@@ -495,12 +676,14 @@ fn show_management_center(app: AppHandle) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().expect("Unable to resolve app data directory");
             std::fs::create_dir_all(&app_data_dir).expect("Unable to create app data directory");
-            let connection = storage::open(&app_data_dir.join("tick-note.sqlite"))
+            let db_path = app_data_dir.join("tick-note.sqlite");
+            let connection = storage::open(&db_path)
                 .expect("Unable to initialize Tick Note database");
-            app.manage(storage::DbState(std::sync::Mutex::new(connection)));
+            app.manage(storage::DbState(std::sync::Mutex::new(connection), db_path));
 
             use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
             let manager_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
@@ -526,9 +709,12 @@ pub fn run() {
             app.global_shortcut().register(new_note_shortcut)?;
 
             let open_item = MenuItem::with_id(app, "open", "打开管理中心", true, None::<&str>)?;
+            let tasks_item = MenuItem::with_id(app, "tasks", "打开任务中心", true, None::<&str>)?;
             let new_item = MenuItem::with_id(app, "new-note", "新建便签", true, None::<&str>)?;
+            let toggle_notes_item = MenuItem::with_id(app, "toggle-notes", "显示 / 隐藏全部便签", true, None::<&str>)?;
+            let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Tick Note", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &new_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&open_item, &tasks_item, &new_item, &toggle_notes_item, &settings_item, &quit_item])?;
 
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().cloned().expect("Default application icon is configured"))
@@ -537,10 +723,13 @@ pub fn run() {
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => { let _ = show_management_center(app.clone()); }
+                    "tasks" => { let _ = show_tasks_center(app.clone()); }
                     "new-note" => {
                         let state = app.state::<storage::DbState>();
                         let _ = create_note_window(app.clone(), state, None);
                     }
+                    "toggle-notes" => toggle_all_note_windows(app),
+                    "settings" => { let _ = show_settings_center(app.clone()); }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -556,15 +745,25 @@ pub fn run() {
                 .build(app)?;
 
             restore_note_windows(app.handle());
+            if std::env::args().any(|arg| arg == "--background") {
+                if let Some(manager) = app.get_webview_window("manager") {
+                    let _ = manager.hide();
+                }
+            }
             start_reminder_scheduler(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             create_note_window,
             save_note,
+            update_note_appearance,
             list_notes,
             create_task,
             get_task,
+            list_note_tasks,
+            list_categories,
+            create_category,
+            delete_category,
             list_tasks,
             update_task_status,
             open_task_from_reminder,
@@ -572,6 +771,10 @@ pub fn run() {
             get_dashboard_stats,
             create_reminder,
             list_reminders,
+            backup_database,
+            restore_database,
+            get_autostart_enabled,
+            set_autostart_enabled,
             set_current_window_pin,
             hide_current_window,
             show_management_center
