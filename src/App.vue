@@ -162,6 +162,52 @@ const weeklyTrend = computed(() => Array.from({length:7}, (_, index) => {
   return {label: new Intl.DateTimeFormat("zh-CN",{weekday:"short"}).format(date), count: tasks.value.filter((task) => task.completed_at !== null && task.completed_at >= start && task.completed_at < end).length};
 }));
 const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item) => item.count)));
+type AnalyticsRange = "day" | "week" | "month" | "custom";
+const analyticsRange = ref<AnalyticsRange>("month");
+function toDateInputValue(date: Date) {
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 10);
+}
+const todayForAnalytics = new Date();
+const analyticsStartDate = ref(toDateInputValue(new Date(todayForAnalytics.getFullYear(), todayForAnalytics.getMonth(), 1)));
+const analyticsEndDate = ref(toDateInputValue(todayForAnalytics));
+const analyticsBounds = computed(() => {
+  const now = new Date();
+  let start: Date;
+  let end: Date;
+  if (analyticsRange.value === "day") {
+    start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    end = new Date(start); end.setDate(end.getDate() + 1);
+  } else if (analyticsRange.value === "week") {
+    start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    end = new Date(start); end.setDate(end.getDate() + 7);
+  } else if (analyticsRange.value === "custom") {
+    start = new Date(analyticsStartDate.value + "T00:00:00");
+    end = new Date(analyticsEndDate.value + "T00:00:00");
+    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end < start) {
+      start = new Date(now.getFullYear(), now.getMonth(), 1);
+      end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    } else end.setDate(end.getDate() + 1);
+  } else {
+    start = new Date(now.getFullYear(), now.getMonth(), 1);
+    end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+  }
+  return { start: Math.floor(start.getTime() / 1000), end: Math.floor(end.getTime() / 1000) };
+});
+const analyticsTasks = computed(() => tasks.value.filter(task => task.created_at >= analyticsBounds.value.start && task.created_at < analyticsBounds.value.end));
+const analyticsCompleted = computed(() => analyticsTasks.value.filter(task => task.status === "completed").length);
+const analyticsEligible = computed(() => analyticsTasks.value.filter(task => task.status !== "cancelled").length);
+const analyticsCompletionRate = computed(() => analyticsEligible.value ? Math.round(analyticsCompleted.value / analyticsEligible.value * 100) : 0);
+const analyticsOverdue = computed(() => analyticsTasks.value.filter(task => (task.status === "todo" || task.status === "in_progress") && task.due_at !== null && task.due_at < Date.now() / 1000).length);
+const analyticsCategoryDistribution = computed(() => [
+  { id: "uncategorized", name: "未分类", count: analyticsTasks.value.filter(task => !task.category_id).length },
+  ...categories.value.map(category => ({ id: category.id, name: category.name, count: analyticsTasks.value.filter(task => task.category_id === category.id).length }))
+].filter(item => item.count > 0));
+const analyticsPriorityDistribution = computed(() => [1,2,3,4].map(priority => ({
+  id: priority, name: "P" + priority, count: analyticsTasks.value.filter(task => task.priority === priority).length
+})).filter(item => item.count > 0));
+
 const boardColumns = computed(() => [
   {id:"todo",title:"待办",items:filteredTasks.value.filter((task)=>task.status==="todo")},
   {id:"in_progress",title:"进行中",items:filteredTasks.value.filter((task)=>task.status==="in_progress")},
@@ -733,10 +779,17 @@ onBeforeUnmount(() => {
           <div class="calendar-grid"><div v-for="day in weekLabels" :key="day" class="calendar-weekday">{{day}}</div><section v-for="day in calendarDays" :key="day.key" class="calendar-day" :class="{muted:!day.inMonth,today:day.key===new Date().toDateString()}"><span class="calendar-day-number">{{day.date.getDate()}}</span><button v-for="task in day.tasks.slice(0,3)" :key="task.id" class="calendar-task" @click="selectCalendarTask(task.id)">{{task.title}}</button><small v-if="day.tasks.length>3">还有 {{day.tasks.length-3}} 项</small></section></div>
         </template>
         <template v-else-if="activeNav==='analytics'">
-          <div class="page-heading"><div><div class="date-label">PERSONAL PRODUCTIVITY</div><h1>统计分析</h1><p>通过任务完成情况了解自己的节奏。</p></div></div>
-          <div class="analytics-cards"><article class="stat-card"><span>任务总数</span><strong>{{tasks.length}}</strong><small>当前未归档任务</small></article><article class="stat-card"><span>完成率</span><strong>{{completionRate}}%</strong><small>{{completed}} 项已完成（不含已取消）</small></article><article class="stat-card"><span>当前逾期</span><strong>{{overdueTasks.length}}</strong><small>需要关注的任务</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>从创建到完成</small></article></div>
-          <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天完成趋势</h2><p>按任务完成时间统计</p></div></div><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.count}}</strong><i :style="{height:Math.max(5,point.count/maxWeeklyCount*100)+'%'}"></i><small>{{point.label}}</small></div></div></article>
-          <article class="panel analytics-summary"><h2>任务状态分布</h2><div v-for="column in boardColumns" :key="column.id" class="distribution-row"><span>{{column.title}}</span><div><i :style="{width:(tasks.length?column.items.length/tasks.length*100:0)+'%'}"></i></div><strong>{{column.items.length}}</strong></div></article>
+          <div class="page-heading"><div><div class="date-label">PERSONAL PRODUCTIVITY</div><h1>统计分析</h1><p>按时间范围查看任务完成、逾期、分类和优先级分布。</p></div></div>
+          <div class="analytics-filter-bar">
+            <div class="analytics-range-switch"><button :class="{active:analyticsRange==='day'}" @click="analyticsRange='day'">今天</button><button :class="{active:analyticsRange==='week'}" @click="analyticsRange='week'">本周</button><button :class="{active:analyticsRange==='month'}" @click="analyticsRange='month'">本月</button><button :class="{active:analyticsRange==='custom'}" @click="analyticsRange='custom'">自定义</button></div>
+            <div v-if="analyticsRange==='custom'" class="analytics-custom-dates"><label>开始 <input v-model="analyticsStartDate" type="date"/></label><label>结束 <input v-model="analyticsEndDate" type="date"/></label></div>
+          </div>
+          <div class="analytics-cards"><article class="stat-card"><span>周期内创建</span><strong>{{analyticsTasks.length}}</strong><small>按任务创建日期统计</small></article><article class="stat-card"><span>完成率</span><strong>{{analyticsCompletionRate}}%</strong><small>{{analyticsCompleted}} 项已完成（排除已取消）</small></article><article class="stat-card"><span>周期内逾期</span><strong>{{analyticsOverdue}}</strong><small>周期内创建且当前仍逾期</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>全部已完成任务的平均耗时</small></article></div>
+          <div class="analytics-distribution-grid">
+            <article class="panel analytics-summary"><h2>分类分布</h2><div v-for="item in analyticsCategoryDistribution" :key="item.id" class="distribution-row"><span>{{item.name}}</span><div><i :style="{width:(analyticsTasks.length?item.count/analyticsTasks.length*100:0)+'%'}"></i></div><strong>{{item.count}}</strong></div><p v-if="!analyticsCategoryDistribution.length" class="analytics-empty">所选周期内暂无任务。</p></article>
+            <article class="panel analytics-summary"><h2>优先级分布</h2><div v-for="item in analyticsPriorityDistribution" :key="item.id" class="distribution-row"><span>{{item.name}}</span><div><i :style="{width:(analyticsTasks.length?item.count/analyticsTasks.length*100:0)+'%'}"></i></div><strong>{{item.count}}</strong></div><p v-if="!analyticsPriorityDistribution.length" class="analytics-empty">所选周期内暂无任务。</p></article>
+          </div>
+          <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天完成趋势</h2><p>按任务完成时间统计，与上方创建周期筛选独立</p></div></div><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.count}}</strong><i :style="{height:Math.max(5,point.count/maxWeeklyCount*100)+'%'}"></i><small>{{point.label}}</small></div></div></article>
         </template>
         <template v-else-if="activeNav==='settings'">
           <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
