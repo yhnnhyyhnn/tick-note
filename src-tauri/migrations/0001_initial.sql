@@ -120,3 +120,5 @@ CREATE INDEX IF NOT EXISTS idx_tasks_completed_at ON tasks(completed_at) WHERE d
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_reminders_next_fire ON reminders(next_fire_at) WHERE is_enabled = 1;
 CREATE INDEX IF NOT EXISTS idx_task_events_task_time ON task_events(task_id, occurred_at);
+
+PRAGMA user_version = 1;

@@ -2,31 +2,57 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 const params = new URLSearchParams(window.location.search);
 const isNoteWindow = params.get("surface") === "note";
 const isReminderWindow = params.get("surface") === "reminder";
 const reminderTaskId = params.get("id") ?? "";
 const noteId = params.get("id") ?? "local-preview";
+const noteTheme = ref("cream");
+const noteOpacity = ref(0.94);
+const noteFontSize = ref(14);
+const noteTasks = ref<TaskItem[]>([]);
+const newNoteTaskTitle = ref("");
+const noteThemes = [
+  {id:"cream",color:"#F4EEDC",label:"奶油白"},
+  {id:"mint",color:"#E2EFE8",label:"薄荷绿"},
+  {id:"blue",color:"#E4EBF5",label:"雾霾蓝"},
+  {id:"lilac",color:"#EEE7F5",label:"淡雅紫"},
+  {id:"coral",color:"#F5E5E2",label:"浅珊瑚"},
+  {id:"dark",color:"#30343B",label:"深空灰"}
+];
+const noteBackground = computed(() => {
+  const colors:Record<string,[number,number,number]> = {cream:[244,238,220],mint:[226,239,232],blue:[228,235,245],lilac:[238,231,245],coral:[245,229,226],dark:[48,52,59]};
+  const [r,g,b] = colors[noteTheme.value] ?? colors.cream;
+  return `rgba(${r},${g},${b},${noteOpacity.value})`;
+});
+const noteTextColor = computed(() => noteTheme.value === "dark" ? "#F1F3F5" : "#424a59");
 const title = ref("今天要完成的事情");
 const body = ref("把重要的事情写下来，让思路保持清晰。\n\n• 完成产品方案\n• 验证桌面窗口\n• 整理开发任务");
 const saved = ref(true);
 const pinned = ref(true);
 const compact = ref(false);
 const activeNav = ref("overview");
-type TaskItem = {id:string;title:string;description:string;status:string;priority:number;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
+type TaskItem = {id:string;title:string;description:string;status:string;priority:number;category_id:string|null;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
 const tasks = ref<TaskItem[]>([]);
 const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
+const newTaskCategory = ref("");
+const categories = ref<Array<{id:string;name:string;color:string;sort_order:number}>>([]);
+const newCategoryName = ref("");
 const reminderNotice = ref("");
 const reminderTaskTitle = ref("正在加载任务…");
 const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
 let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
+let unlistenNavigateSettings: (() => void) | undefined;
 const selectedTaskId = ref("");
 const taskView = ref<"list" | "board">("list");
 const calendarDate = ref(new Date());
+const autostartEnabled = ref(false);
+const backupStatus = ref("");
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
 const completionRate = computed(() => tasks.value.length ? Math.round(completed.value / tasks.value.length * 100) : 0);
 const overdueTasks = computed(() => tasks.value.filter((task) => (task.status === "todo" || task.status === "in_progress") && task.due_at !== null && task.due_at < Date.now() / 1000));
@@ -107,22 +133,66 @@ async function loadTasks() {
   try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
   catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
 }
+async function loadCategories() {
+  try { categories.value = await invoke("list_categories"); }
+  catch (error) { console.warn("Categories are available in the Tauri desktop runtime", error); }
+}
+async function createCategory() {
+  const name = newCategoryName.value.trim();
+  if (!name) return;
+  try { await invoke("create_category", { name, color: "#7895cf" }); newCategoryName.value = ""; await loadCategories(); }
+  catch (error) { backupStatus.value = "分类创建失败：" + String(error); }
+}
+async function deleteCategory(id: string) {
+  if (!window.confirm("删除分类不会删除任务，相关任务将变为未分类。确定删除吗？")) return;
+  try { await invoke("delete_category", { id }); await loadCategories(); await loadTasks(); }
+  catch (error) { backupStatus.value = "分类删除失败：" + String(error); }
+}
 async function loadDashboardStats() {
   try { dashboardStats.value = await invoke("get_dashboard_stats"); }
   catch (error) { console.warn("Dashboard metrics are available in the Tauri desktop runtime", error); }
+}
+async function loadSettings() {
+  try { autostartEnabled.value = await invoke<boolean>("get_autostart_enabled"); }
+  catch (error) { console.warn("Autostart settings are available in the Windows desktop runtime", error); }
+}
+async function toggleAutostart(enabled: boolean) {
+  try {
+    await invoke("set_autostart_enabled", { enabled });
+    autostartEnabled.value = enabled;
+  } catch (error) { backupStatus.value = String(error); }
+}
+async function exportBackup() {
+  try {
+    const destination = await saveDialog({defaultPath:"tick-note-backup.sqlite",filters:[{name:"Tick Note Backup",extensions:["sqlite","db"]}]});
+    if (!destination) return;
+    await invoke("backup_database", { destination });
+    backupStatus.value = "备份已成功创建：" + destination;
+  } catch (error) { backupStatus.value = "备份失败：" + String(error); }
+}
+async function importBackup() {
+  try {
+    const sourcePath = await openDialog({multiple:false,directory:false,filters:[{name:"Tick Note Backup",extensions:["sqlite","db"]}]});
+    if (typeof sourcePath !== "string") return;
+    if (!window.confirm("恢复备份会覆盖当前本地数据。建议先创建一份当前数据备份。确定继续吗？")) return;
+    await invoke("restore_database", { sourcePath });
+    await loadNotes(); await loadTasks(); await loadDashboardStats();
+    backupStatus.value = "备份恢复成功。";
+  } catch (error) { backupStatus.value = "恢复失败：" + String(error); }
 }
 async function createTask() {
   const cleanTitle = newTaskTitle.value.trim();
   if (!cleanTitle) return;
   try {
     const dueAt = newTaskDue.value ? Math.floor(new Date(newTaskDue.value).getTime() / 1000) : null;
-    const taskId = await invoke<string>("create_task", { title: cleanTitle, description: "", dueAt, priority: 2, noteId: null });
+    const taskId = await invoke<string>("create_task", { title: cleanTitle, description: "", dueAt, priority: 2, noteId: null, categoryId: newTaskCategory.value || null });
     if (dueAt !== null) {
       await invoke("create_reminder", { taskId, dueAt, leadMinutes: newTaskLead.value });
     }
     newTaskTitle.value = "";
     newTaskDue.value = "";
     newTaskLead.value = 0;
+    newTaskCategory.value = "";
     await loadTasks();
     await loadDashboardStats();
   } catch (error) { console.error("Unable to create task or reminder", error); }
@@ -154,6 +224,34 @@ async function persistNote() {
     console.warn("Note persistence is available in the Tauri desktop runtime", error);
   }
 }
+async function persistAppearance() {
+  try { await invoke("update_note_appearance", { id: noteId, colorTheme: noteTheme.value, opacity: noteOpacity.value, fontSize: noteFontSize.value }); }
+  catch (error) { console.warn("Appearance settings are saved in the Tauri desktop runtime", error); }
+}
+async function loadNoteTasks() {
+  try { noteTasks.value = await invoke<TaskItem[]>("list_note_tasks", { noteId }); }
+  catch (error) { console.warn("Note checklist is available in the Tauri desktop runtime", error); }
+}
+async function createNoteTask() {
+  const taskTitle = newNoteTaskTitle.value.trim();
+  if (!taskTitle) return;
+  try {
+    await invoke("create_task", { title: taskTitle, description: "", dueAt: null, priority: 2, noteId, categoryId: null });
+    newNoteTaskTitle.value = "";
+    await loadNoteTasks();
+  } catch (error) { console.error("Unable to add checklist item", error); }
+}
+async function toggleNoteTask(id: string) {
+  const task = noteTasks.value.find((item) => item.id === id);
+  if (!task) return;
+  const status = task.status === "completed" ? "todo" : "completed";
+  try { await invoke("update_task_status", { id, status }); await loadNoteTasks(); }
+  catch (error) { console.error("Unable to update checklist item", error); }
+}
+function setNoteTheme(theme: string) {
+  noteTheme.value = theme;
+  void persistAppearance();
+}
 function markEditing() {
   saved.value = false;
   if (saveTimer !== undefined) window.clearTimeout(saveTimer);
@@ -170,7 +268,9 @@ onMounted(async () => {
   if (!isNoteWindow && !isReminderWindow) {
     await loadNotes();
     await loadTasks();
+    await loadCategories();
     await loadDashboardStats();
+    await loadSettings();
     try {
       unlistenReminder = await listen<{title:string;task_id:string}>("reminder-fired", (event) => {
         reminderNotice.value = event.payload.title;
@@ -179,33 +279,39 @@ onMounted(async () => {
         selectedTaskId.value = event.payload;
         activeNav.value = "tasks";
       });
+      unlistenNavigateSettings = await listen("navigate-settings", () => { activeNav.value = "settings"; });
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
+    await loadNoteTasks();
     try {
-      const records = await invoke<Array<{id:string;title:string;content:string}>>("list_notes");
+      const records = await invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes");
       const record = records.find((item) => item.id === noteId);
-      if (record) { title.value = record.title; body.value = record.content; }
+      if (record) {
+        title.value = record.title; body.value = record.content;
+        noteTheme.value = record.color_theme; noteOpacity.value = record.opacity; noteFontSize.value = record.font_size;
+      }
     } catch (error) { console.warn("Note loading is available in the Tauri desktop runtime", error); }
   }
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
-onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); unlistenReminder?.(); unlistenNavigateTask?.(); });
+onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); unlistenReminder?.(); unlistenNavigateTask?.(); unlistenNavigateSettings?.(); });
 </script>
 
 <template>
   <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
 
-  <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact }">
+  <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact, dark:noteTheme==='dark' }" :style="{backgroundColor:noteBackground,color:noteTextColor}">
     <header class="note-toolbar" data-tauri-drag-region>
-      <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="toolbar-spacer"></div>
+      <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="theme-controls"><button v-for="theme in noteThemes" :key="theme.id" class="theme-swatch" :title="theme.label" :style="{background:theme.color}" :class="{selected:noteTheme===theme.id}" @click="setNoteTheme(theme.id)"></button></div><input v-model.number="noteOpacity" class="opacity-control" type="range" min="0.25" max="1" step="0.05" aria-label="便签透明度" @change="persistAppearance"/><div class="toolbar-spacer"></div>
       <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
       <button class="icon-button" title="迷你模式" @click="compact = !compact">↕</button>
       <button class="icon-button" title="隐藏便签" @click="hideCurrent">×</button>
     </header>
     <section class="note-content">
-      <input v-model="title" class="note-title" aria-label="便签标题" @input="markEditing"/>
-      <textarea v-if="!compact" v-model="body" class="note-editor" aria-label="便签内容" @input="markEditing"></textarea>
+      <input v-model="title" class="note-title" :style="{color:noteTextColor}" aria-label="便签标题" @input="markEditing"/>
+      <textarea v-if="!compact" v-model="body" class="note-editor" :style="{color:noteTextColor,fontSize:noteFontSize+'px'}" aria-label="便签内容" @input="markEditing"></textarea>
+      <section v-if="!compact" class="note-checklist"><div class="checklist-heading"><strong>任务清单</strong><span>{{noteTasks.filter(task=>task.status==='completed').length}} / {{noteTasks.length}}</span></div><label v-for="task in noteTasks" :key="task.id" class="checklist-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleNoteTask(task.id)"/><span :class="{done:task.status==='completed'}">{{task.title}}</span></label><form class="checklist-add" @submit.prevent="createNoteTask"><input v-model="newNoteTaskTitle" placeholder="添加清单任务…"/><button type="submit">＋</button></form></section>
       <div v-if="!compact" class="note-footer"><span class="save-state"><i :class="{ saved }"></i>{{ saved ? "已保存" : "正在保存…" }}</span><span class="note-id">{{ noteId.slice(0,8) }}</span></div>
     </section>
   </main>
@@ -223,10 +329,8 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
         <button :class="{active:activeNav==='analytics'}" @click="activeNav='analytics'"><span>⌁</span> 统计分析</button>
       </nav>
       <div class="nav-label category-label">分类</div>
-      <div class="category-item"><i class="dot blue"></i> 工作项目</div>
-      <div class="category-item"><i class="dot green"></i> 个人生活</div>
-      <div class="category-item"><i class="dot purple"></i> 学习计划</div>
-      <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button">⚙</button></div>
+      <div v-for="category in categories" :key="category.id" class="category-item"><i class="dot" :style="{background:category.color}"></i> {{category.name}}</div>
+      <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button" @click="activeNav='settings'">⚙</button></div>
     </aside>
     <section class="workspace">
       <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
@@ -257,7 +361,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
         </template>
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
-          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><button class="primary-button" type="submit">添加任务</button></form>
+          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
           <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
             <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
@@ -274,9 +378,17 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天完成趋势</h2><p>按任务完成时间统计</p></div></div><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.count}}</strong><i :style="{height:Math.max(5,point.count/maxWeeklyCount*100)+'%'}"></i><small>{{point.label}}</small></div></div></article>
           <article class="panel analytics-summary"><h2>任务状态分布</h2><div v-for="column in boardColumns" :key="column.id" class="distribution-row"><span>{{column.title}}</span><div><i :style="{width:(tasks.length?column.items.length/tasks.length*100:0)+'%'}"></i></div><strong>{{column.items.length}}</strong></div></article>
         </template>
+        <template v-else-if="activeNav==='settings'">
+          <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
+          <div class="settings-layout">
+            <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
+            <article class="panel settings-card"><h2>分类管理</h2><form class="category-create-form" @submit.prevent="createCategory"><input v-model="newCategoryName" maxlength="60" placeholder="输入新分类名称…"/><button class="secondary-button" type="submit">添加分类</button></form><div v-for="category in categories" :key="category.id" class="category-manage-row"><span><i class="dot" :style="{background:category.color}"></i>{{category.name}}</span><button @click="deleteCategory(category.id)">删除</button></div></article>
+            <article class="panel settings-card"><h2>数据备份与恢复</h2><p class="settings-description">数据仅保存在本机。建议定期导出备份，并将备份文件保存到安全位置。</p><div class="backup-actions"><button class="primary-button" @click="exportBackup">导出数据库备份</button><button class="secondary-button" @click="importBackup">从备份恢复</button></div><div v-if="backupStatus" class="backup-status">{{backupStatus}}</div></article>
+            <article class="panel settings-card"><h2>关于 Tick Note</h2><div class="setting-row"><div><strong>版本</strong><small>0.1.0 · Windows 桌面版</small></div><span class="setting-fixed">本地优先</span></div></article>
+          </div>
+        </template>
         <template v-else>
-          <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>{{activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析'}}</h1><p>此页面正在按产品规格逐步实现。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
-          <article class="panel placeholder-panel"><div class="placeholder-icon">✦</div><h2>正在搭建 {{activeNav==='notes'?'便签管理':activeNav==='tasks'?'任务管理':activeNav==='calendar'?'日历':'统计分析'}} 模块</h2><p>当前为工程原型页面，后续里程碑会接入 SQLite 真实数据和完整交互。</p></article>
+          <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>工作空间</h1><p>选择左侧导航继续。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
         </template>
       </div>
     </section>
