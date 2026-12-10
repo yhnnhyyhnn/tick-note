@@ -852,3 +852,32 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
 }
+
+#[cfg(test)]
+mod reminder_tests {
+    use super::next_recurrence_after;
+
+    #[test]
+    fn daily_recurrence_moves_to_a_future_local_time() {
+        let now = chrono::Local::now().timestamp();
+        let scheduled_at = now - 2 * 86400;
+        let next = next_recurrence_after(scheduled_at, "daily", now)
+            .expect("daily recurrence should produce a future occurrence");
+        assert!(next > now);
+    }
+
+    #[test]
+    fn weekly_recurrence_moves_forward_by_a_week() {
+        let now = chrono::Local::now().timestamp();
+        let scheduled_at = now - 8 * 86400;
+        let next = next_recurrence_after(scheduled_at, "weekly", now)
+            .expect("weekly recurrence should produce a future occurrence");
+        assert!(next > now);
+    }
+
+    #[test]
+    fn unknown_recurrence_is_rejected() {
+        let now = chrono::Local::now().timestamp();
+        assert!(next_recurrence_after(now, "hourly", now).is_none());
+    }
+}
