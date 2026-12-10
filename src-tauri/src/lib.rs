@@ -1969,3 +1969,68 @@ mod reminder_snooze_persistence_tests {
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
     }
 }
+
+#[cfg(test)]
+mod recurrence_calendar_boundary_tests {
+    use super::{next_recurrence_after, reminder_recurrence_anchor};
+    use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+
+    fn local_timestamp(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+        let date = NaiveDate::from_ymd_opt(year, month, day).expect("valid calendar date");
+        let time = NaiveTime::from_hms_opt(hour, 0, 0).expect("valid wall-clock time");
+        Local.from_local_datetime(&date.and_time(time))
+            .earliest()
+            .expect("test date should be representable in local timezone")
+            .timestamp()
+    }
+
+    #[test]
+    fn recurrence_anchor_applies_bounded_lead_time_without_drift() {
+        let trigger_at = 1_735_689_600_i64;
+        assert_eq!(reminder_recurrence_anchor(trigger_at, 15), trigger_at - 900);
+        assert_eq!(reminder_recurrence_anchor(trigger_at, -10), trigger_at);
+        assert_eq!(reminder_recurrence_anchor(trigger_at, 20_000), trigger_at - 10_080 * 60);
+    }
+
+    #[test]
+    fn monthly_recurrence_keeps_january_31_anchor_through_leap_february() {
+        let anchor = local_timestamp(2024, 1, 31, 9);
+        let february = next_recurrence_after(anchor, "monthly", anchor + 1)
+            .expect("February occurrence should exist");
+        let march = next_recurrence_after(anchor, "monthly", february + 1)
+            .expect("March occurrence should exist");
+        let february_local = Local.timestamp_opt(february, 0).single().expect("valid February timestamp");
+        let march_local = Local.timestamp_opt(march, 0).single().expect("valid March timestamp");
+
+        assert_eq!((february_local.month(), february_local.day()), (2, 29));
+        assert_eq!((march_local.month(), march_local.day()), (3, 31));
+    }
+
+    #[test]
+    fn monthly_recurrence_clamps_non_leap_february_but_returns_to_anchor_day() {
+        let anchor = local_timestamp(2025, 1, 31, 9);
+        let february = next_recurrence_after(anchor, "monthly", anchor + 1)
+            .expect("February occurrence should exist");
+        let march = next_recurrence_after(anchor, "monthly", february + 1)
+            .expect("March occurrence should exist");
+        let february_local = Local.timestamp_opt(february, 0).single().expect("valid February timestamp");
+        let march_local = Local.timestamp_opt(march, 0).single().expect("valid March timestamp");
+
+        assert_eq!((february_local.month(), february_local.day()), (2, 28));
+        assert_eq!((march_local.month(), march_local.day()), (3, 31));
+    }
+
+    #[test]
+    fn daily_and_weekly_recurrence_advance_from_the_original_anchor() {
+        let anchor = local_timestamp(2026, 3, 7, 9);
+        let daily = next_recurrence_after(anchor, "daily", anchor + 1)
+            .expect("daily occurrence should exist");
+        let weekly = next_recurrence_after(anchor, "weekly", anchor + 1)
+            .expect("weekly occurrence should exist");
+        let daily_local = Local.timestamp_opt(daily, 0).single().expect("valid daily timestamp");
+        let weekly_local = Local.timestamp_opt(weekly, 0).single().expect("valid weekly timestamp");
+
+        assert_eq!((daily_local.month(), daily_local.day(), daily_local.hour()), (3, 8, 9));
+        assert_eq!((weekly_local.month(), weekly_local.day(), weekly_local.hour()), (3, 14, 9));
+    }
+}
