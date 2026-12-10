@@ -31,6 +31,7 @@ fn create_note_window(
     app: AppHandle,
     db: State<'_, storage::DbState>,
     note_id: Option<String>,
+    category_id: Option<String>,
 ) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{}", id.replace('-', ""));
@@ -129,6 +130,7 @@ struct TaskRecord {
     description: String,
     status: String,
     priority: i64,
+    category_id: Option<String>,
     due_at: Option<i64>,
     completed_at: Option<i64>,
     created_at: i64,
@@ -152,8 +154,8 @@ fn create_task(
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO tasks (id, title, description, status, priority, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'todo', ?4, ?5, ?6, ?6)",
-        params![id, clean_title, description.unwrap_or_default(), priority.unwrap_or(2).clamp(1, 4), due_at, now],
+        "INSERT INTO tasks (id, title, description, status, priority, category_id, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'todo', ?4, ?5, ?6, ?7, ?7)",
+        params![id, clean_title, description.unwrap_or_default(), priority.unwrap_or(2).clamp(1, 4), category_id, due_at, now],
     ).map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'created', ?3, '{}')",
@@ -173,12 +175,12 @@ fn create_task(
 fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     connection.query_row(
-        "SELECT id, title, description, status, priority, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+        "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
         params![id],
         |row| Ok(TaskRecord {
             id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
-            status: row.get(3)?, priority: row.get(4)?, due_at: row.get(5)?,
-            completed_at: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+            status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+            due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
         }),
     ).map_err(|e| e.to_string())
 }
@@ -187,12 +189,12 @@ fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, S
 fn list_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT id, title, description, status, priority, due_at, completed_at, created_at, updated_at FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, due_at IS NULL, due_at ASC, created_at DESC"
+        "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY CASE status WHEN 'todo' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END, due_at IS NULL, due_at ASC, created_at DESC"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(TaskRecord {
         id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
-        status: row.get(3)?, priority: row.get(4)?, due_at: row.get(5)?,
-        completed_at: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+        status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+        due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
     })).map_err(|e| e.to_string())?;
     let mut tasks = Vec::new();
     for row in rows { tasks.push(row.map_err(|e| e.to_string())?); }
@@ -226,6 +228,48 @@ fn update_task_status(
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
+}
+
+#[derive(Serialize)]
+struct CategoryRecord {
+    id: String,
+    name: String,
+    color: String,
+    sort_order: i64,
+}
+
+#[tauri::command]
+fn list_categories(db: State<'_, storage::DbState>) -> Result<Vec<CategoryRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare("SELECT id, name, color, sort_order FROM categories ORDER BY sort_order, name")
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(CategoryRecord {
+        id: row.get(0)?, name: row.get(1)?, color: row.get(2)?, sort_order: row.get(3)?,
+    })).map_err(|e| e.to_string())?;
+    let mut categories = Vec::new();
+    for row in rows { categories.push(row.map_err(|e| e.to_string())?); }
+    Ok(categories)
+}
+
+#[tauri::command]
+fn create_category(db: State<'_, storage::DbState>, name: String, color: Option<String>) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 60 { return Err("分类名称必须为 1 到 60 个字符".to_string()); }
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_unix();
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.execute(
+        "INSERT INTO categories (id, name, color, sort_order, created_at, updated_at) VALUES (?1, ?2, ?3, 0, ?4, ?4)",
+        params![id, name, color.unwrap_or_else(|| "#7895cf".to_string()), now],
+    ).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn delete_category(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.execute("DELETE FROM categories WHERE id = ?1", params![id]).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -641,6 +685,9 @@ pub fn run() {
             list_notes,
             create_task,
             get_task,
+            list_categories,
+            create_category,
+            delete_category,
             list_tasks,
             update_task_status,
             open_task_from_reminder,
