@@ -419,6 +419,76 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
 }
 
 #[tauri::command]
+fn backup_database(db: State<'_, storage::DbState>, destination: String) -> Result<(), String> {
+    let path = std::path::PathBuf::from(destination);
+    if path == db.1 { return Err("Backup destination cannot be the live database".to_string()); }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    if path.exists() { std::fs::remove_file(&path).map_err(|e| e.to_string())?; }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let destination = path.to_string_lossy().to_string();
+    connection.execute("VACUUM INTO ?1", params![destination]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn restore_database(db: State<'_, storage::DbState>, source_path: String) -> Result<(), String> {
+    let path = std::path::PathBuf::from(source_path);
+    if !path.is_file() { return Err("Backup file does not exist".to_string()); }
+    if path == db.1 { return Err("Cannot restore from the active database file".to_string()); }
+    let source = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+    let integrity: String = source.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if integrity != "ok" { return Err(format!("Backup integrity check failed: {integrity}")); }
+    let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|e| e.to_string())?;
+    if version != 1 { return Err(format!("Unsupported backup schema version: {version}")); }
+
+    let mut destination = db.0.lock().map_err(|e| e.to_string())?;
+    let backup = rusqlite::backup::Backup::new(&source, &mut *destination).map_err(|e| e.to_string())?;
+    backup.run_to_completion(5, std::time::Duration::from_millis(250), None).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let key = current_user.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    match key {
+        Ok(key) => Ok(key.get_value::<String, _>("Tick Note").is_ok()),
+        Err(_) => Ok(false),
+    }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn get_autostart_enabled() -> Result<bool, String> { Ok(false) }
+
+#[cfg(windows)]
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    use winreg::{enums::{HKEY_CURRENT_USER, KEY_WRITE}, RegKey};
+    let current_user = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = current_user.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run").map_err(|e| e.to_string())?;
+    if enabled {
+        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command = format!("\\\"{}\\\" --background", executable.display());
+        key.set_value("Tick Note", &command).map_err(|e| e.to_string())?;
+    } else {
+        let _ = key.delete_value("Tick Note");
+    }
+    let _ = KEY_WRITE;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn set_autostart_enabled(_enabled: bool) -> Result<(), String> {
+    Err("Automatic startup is only supported on Windows".to_string())
+}
+
+#[tauri::command]
 fn set_current_window_pin(
     window: tauri::WebviewWindow,
     db: State<'_, storage::DbState>,
