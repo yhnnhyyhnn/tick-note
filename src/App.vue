@@ -121,7 +121,7 @@ const filteredTasks = computed(() => tasks.value.filter((task) => {
   const matchesStatus = taskStatusFilter.value === "all" || task.status === taskStatusFilter.value;
   return matchesText && matchesStatus;
 }));
-type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;trigger_at:number;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean};
+type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;trigger_at:number;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean;last_delivery_status:string|null;delivery_attempts:number|null;last_delivery_error:string|null};
 const reminders = ref<ReminderItem[]>([]);
 const editingReminderId = ref("");
 const editReminderDue = ref("");
@@ -770,6 +770,8 @@ onBeforeUnmount(() => {
                   <strong>{{item.task_title}}</strong>
                   <small>{{item.next_fire_at ? new Date(item.next_fire_at*1000).toLocaleString() : "未安排下一次触发"}} · {{item.recurrence_rule ? (item.recurrence_rule==='daily'?'每天重复':item.recurrence_rule==='weekly'?'每周重复':'每月重复') : "单次提醒"}}</small>
                   <small v-if="item.lead_minutes">提前 {{item.lead_minutes}} 分钟提醒</small>
+                  <small v-if="item.last_delivery_status==='failed'" class="reminder-delivery-error">最近一次提醒投递失败（已尝试 {{item.delivery_attempts || 3}} 次）<span v-if="item.last_delivery_error"> · {{item.last_delivery_error}}</span></small>
+                  <small v-else-if="item.last_delivery_status==='pending' && item.delivery_attempts" class="reminder-delivery-pending">提醒投递重试中（第 {{item.delivery_attempts}} 次尝试）</small>
                 </div>
                 <span class="reminder-state" :class="{enabled:item.is_enabled}">{{item.is_enabled?'启用中':'已暂停'}}</span>
                 <button class="text-button" @click="editReminder(item)">编辑</button>
