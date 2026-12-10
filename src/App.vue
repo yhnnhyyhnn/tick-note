@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 const params = new URLSearchParams(window.location.search);
 const isNoteWindow = params.get("surface") === "note";
@@ -25,6 +26,8 @@ const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_thi
 let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
 const selectedTaskId = ref("");
+const autostartEnabled = ref(false);
+const backupStatus = ref("");
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
@@ -71,6 +74,34 @@ async function loadTasks() {
 async function loadDashboardStats() {
   try { dashboardStats.value = await invoke("get_dashboard_stats"); }
   catch (error) { console.warn("Dashboard metrics are available in the Tauri desktop runtime", error); }
+}
+async function loadSettings() {
+  try { autostartEnabled.value = await invoke<boolean>("get_autostart_enabled"); }
+  catch (error) { console.warn("Autostart settings are available in the Windows desktop runtime", error); }
+}
+async function toggleAutostart(enabled: boolean) {
+  try {
+    await invoke("set_autostart_enabled", { enabled });
+    autostartEnabled.value = enabled;
+  } catch (error) { backupStatus.value = String(error); }
+}
+async function exportBackup() {
+  try {
+    const destination = await saveDialog({defaultPath:"tick-note-backup.sqlite",filters:[{name:"Tick Note Backup",extensions:["sqlite","db"]}]});
+    if (!destination) return;
+    await invoke("backup_database", { destination });
+    backupStatus.value = "备份已成功创建：" + destination;
+  } catch (error) { backupStatus.value = "备份失败：" + String(error); }
+}
+async function importBackup() {
+  try {
+    const sourcePath = await openDialog({multiple:false,directory:false,filters:[{name:"Tick Note Backup",extensions:["sqlite","db"]}]});
+    if (typeof sourcePath !== "string") return;
+    if (!window.confirm("恢复备份会覆盖当前本地数据。建议先创建一份当前数据备份。确定继续吗？")) return;
+    await invoke("restore_database", { sourcePath });
+    await loadNotes(); await loadTasks(); await loadDashboardStats();
+    backupStatus.value = "备份恢复成功。";
+  } catch (error) { backupStatus.value = "恢复失败：" + String(error); }
 }
 async function createTask() {
   const cleanTitle = newTaskTitle.value.trim();
@@ -124,6 +155,7 @@ onMounted(async () => {
     await loadNotes();
     await loadTasks();
     await loadDashboardStats();
+    await loadSettings();
     try {
       unlistenReminder = await listen<{title:string;task_id:string}>("reminder-fired", (event) => {
         reminderNotice.value = event.payload.title;
@@ -179,7 +211,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
       <div class="category-item"><i class="dot blue"></i> 工作项目</div>
       <div class="category-item"><i class="dot green"></i> 个人生活</div>
       <div class="category-item"><i class="dot purple"></i> 学习计划</div>
-      <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button">⚙</button></div>
+      <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button" @click="activeNav='settings'">⚙</button></div>
     </aside>
     <section class="workspace">
       <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
@@ -216,9 +248,16 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
           </article>
         </template>
+        <template v-else-if="activeNav==='settings'">
+          <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
+          <div class="settings-layout">
+            <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
+            <article class="panel settings-card"><h2>数据备份与恢复</h2><p class="settings-description">数据仅保存在本机。建议定期导出备份，并将备份文件保存到安全位置。</p><div class="backup-actions"><button class="primary-button" @click="exportBackup">导出数据库备份</button><button class="secondary-button" @click="importBackup">从备份恢复</button></div><div v-if="backupStatus" class="backup-status">{{backupStatus}}</div></article>
+            <article class="panel settings-card"><h2>关于 Tick Note</h2><div class="setting-row"><div><strong>版本</strong><small>0.1.0 · Windows 桌面版</small></div><span class="setting-fixed">本地优先</span></div></article>
+          </div>
+        </template>
         <template v-else>
-          <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>{{activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析'}}</h1><p>此页面正在按产品规格逐步实现。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
-          <article class="panel placeholder-panel"><div class="placeholder-icon">✦</div><h2>正在搭建 {{activeNav==='notes'?'便签管理':activeNav==='tasks'?'任务管理':activeNav==='calendar'?'日历':'统计分析'}} 模块</h2><p>当前为工程原型页面，后续里程碑会接入 SQLite 真实数据和完整交互。</p></article>
+          <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>工作空间</h1><p>选择左侧导航继续。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
         </template>
       </div>
     </section>
