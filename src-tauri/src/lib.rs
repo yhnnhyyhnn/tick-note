@@ -210,6 +210,43 @@ fn update_task_status(
     tx.commit().map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct DashboardStats {
+    total: i64,
+    pending: i64,
+    due_soon: i64,
+    overdue: i64,
+    completed_this_week: i64,
+}
+
+#[tauri::command]
+fn get_dashboard_stats(db: State<'_, storage::DbState>) -> Result<DashboardStats, String> {
+    use chrono::{Datelike, TimeZone};
+    let now = now_unix();
+    let local_now = chrono::Local::now();
+    let monday = local_now.date_naive()
+        - chrono::Duration::days(local_now.weekday().num_days_from_monday() as i64);
+    let week_start = chrono::Local
+        .from_local_datetime(&monday.and_hms_opt(0, 0, 0).unwrap())
+        .earliest()
+        .map(|value| value.timestamp())
+        .unwrap_or(now - 7 * 86400);
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.query_row(
+        "SELECT COUNT(*),
+            COALESCE(SUM(CASE WHEN status IN ('todo','in_progress') THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN status IN ('todo','in_progress') AND due_at >= ?1 AND due_at <= ?2 THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN status IN ('todo','in_progress') AND due_at < ?1 THEN 1 ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN status = 'completed' AND completed_at >= ?3 THEN 1 ELSE 0 END),0)
+         FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL",
+        params![now, now + 86400, week_start],
+        |row| Ok(DashboardStats {
+            total: row.get(0)?, pending: row.get(1)?, due_soon: row.get(2)?,
+            overdue: row.get(3)?, completed_this_week: row.get(4)?,
+        }),
+    ).map_err(|e| e.to_string())
+}
+
 #[derive(Serialize, Clone)]
 struct ReminderNotice {
     reminder_id: String,
@@ -447,6 +484,7 @@ pub fn run() {
             create_task,
             list_tasks,
             update_task_status,
+            get_dashboard_stats,
             create_reminder,
             list_reminders,
             set_current_window_pin,
