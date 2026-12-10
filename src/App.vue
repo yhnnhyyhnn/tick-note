@@ -169,6 +169,37 @@ const boardColumns = computed(() => [
   {id:"cancelled",title:"已取消",items:filteredTasks.value.filter((task)=>task.status==="cancelled")}
 ]);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
+const globalSearchOpen = ref(false);
+const globalSearchQuery = ref("");
+const globalSearchResults = computed(() => {
+  const query = globalSearchQuery.value.trim().toLocaleLowerCase();
+  if (!query) return { notes: [], tasks: [] };
+  const matchingNotes = notes.value.filter(note => (note.title + " " + note.content).toLocaleLowerCase().includes(query)).slice(0, 8);
+  const matchingTasks = tasks.value.filter(task => {
+    const tagText = taskTagLinks.value.filter(link => link.task_id === task.id).map(link => link.name).join(" ");
+    const categoryText = categories.value.find(category => category.id === task.category_id)?.name ?? "";
+    return (task.title + " " + task.description + " " + tagText + " " + categoryText).toLocaleLowerCase().includes(query);
+  }).slice(0, 8);
+  return { notes: matchingNotes, tasks: matchingTasks };
+});
+function openGlobalSearch() {
+  if (isNoteWindow || isReminderWindow) return;
+  globalSearchOpen.value = true;
+  globalSearchQuery.value = "";
+  void Promise.all([loadNotes(), loadTasks(), loadTaskTagLinks()]);
+}
+function closeGlobalSearch() { globalSearchOpen.value = false; }
+function chooseGlobalNote(id: string) {
+  closeGlobalSearch(); activeNav.value = "notes"; void openNoteWindow(id);
+}
+function chooseGlobalTask(task: TaskItem) {
+  closeGlobalSearch(); activeNav.value = "tasks"; taskView.value = "list"; editTask(task);
+}
+function handleGlobalSearchKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !isNoteWindow && !isReminderWindow) {
+    event.preventDefault(); openGlobalSearch();
+  } else if (event.key === "Escape" && globalSearchOpen.value) closeGlobalSearch();
+}
 const noteSearch = ref("");
 const filteredNotes = computed(() => notes.value.filter((note) => (note.title + " " + note.content).toLowerCase().includes(noteSearch.value.toLowerCase())));
 let saveTimer: number | undefined;
@@ -477,6 +508,7 @@ function markEditing() {
 }
 onMounted(async () => {
   document.body.dataset.surface = isNoteWindow ? "note" : isReminderWindow ? "reminder" : "manager";
+  window.addEventListener("keydown", handleGlobalSearchKeydown);
   if (isNoteWindow) window.addEventListener("blur", handleNoteWindowBlur);
   if (isReminderWindow) {
     try {
@@ -523,6 +555,7 @@ onMounted(async () => {
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
 onBeforeUnmount(() => {
   window.removeEventListener("blur", handleNoteWindowBlur);
+  window.removeEventListener("keydown", handleGlobalSearchKeydown);
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -536,6 +569,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <div v-if="globalSearchOpen" class="global-search-backdrop" @click.self="closeGlobalSearch">
+    <section class="global-search-dialog" role="dialog" aria-modal="true" aria-label="搜索便签和任务">
+      <div class="global-search-input-wrap"><span>⌕</span><input v-model="globalSearchQuery" type="search" autofocus placeholder="搜索便签内容、任务、分类或标签…" aria-label="搜索便签和任务"/><kbd>ESC</kbd><button type="button" aria-label="关闭搜索" @click="closeGlobalSearch">×</button></div>
+      <div v-if="!globalSearchQuery.trim()" class="global-search-hint">输入关键词，即可同时搜索便签和任务。</div>
+      <div v-else class="global-search-results">
+        <section v-if="globalSearchResults.notes.length"><h3>便签</h3><button v-for="note in globalSearchResults.notes" :key="note.id" class="global-search-result" @click="chooseGlobalNote(note.id)"><span class="global-search-result-icon">▤</span><span><strong>{{note.title || "未命名便签"}}</strong><small>{{(note.content || "暂无内容").slice(0,100)}}</small></span><kbd>便签</kbd></button></section>
+        <section v-if="globalSearchResults.tasks.length"><h3>任务</h3><button v-for="task in globalSearchResults.tasks" :key="task.id" class="global-search-result" @click="chooseGlobalTask(task)"><span class="global-search-result-icon">☷</span><span><strong>{{task.title}}</strong><small>{{task.description || "暂无描述"}}</small></span><kbd>{{task.status === "completed" ? "已完成" : task.status === "in_progress" ? "进行中" : task.status === "cancelled" ? "已取消" : "待办"}}</kbd></button></section>
+        <p v-if="!globalSearchResults.notes.length && !globalSearchResults.tasks.length" class="global-search-empty">没有找到匹配的便签或任务。</p>
+      </div>
+      <footer class="global-search-footer">搜索范围：便签标题与内容 · 任务标题、描述、分类与标签</footer>
+    </section>
+  </div>
   <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
 
   <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact, dark:noteTheme==='dark' }" :style="{backgroundColor:noteBackground,color:noteTextColor}">
@@ -572,7 +617,7 @@ onBeforeUnmount(() => {
       <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button" @click="activeNav='settings'">⚙</button></div>
     </aside>
     <section class="workspace">
-      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='reminders'?'提醒管理':activeNav==='trash'?'回收站':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
+      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='reminders'?'提醒管理':activeNav==='trash'?'回收站':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button" @click="openGlobalSearch">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
       <div class="page-content">
         <div v-if="reminderNotice" class="reminder-banner"><span>◷</span><div><strong>任务提醒</strong><small>{{reminderNotice}}</small></div><button @click="reminderNotice=''">×</button></div>
         <template v-if="activeNav==='overview'">
