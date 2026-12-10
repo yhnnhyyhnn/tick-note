@@ -28,8 +28,14 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis",
+      "msi"
+    ],
     "shortDescription": "Desktop notes and task reminders",
-    "category": "Productivity"
+    "category": "Productivity",
+    "icon": [
+      "icons/icon.ico"
+    ]
   }
 }
