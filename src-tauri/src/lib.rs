@@ -4,7 +4,7 @@ use rusqlite::params;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Serialize)]
 struct NoteRecord {
@@ -210,6 +210,112 @@ fn update_task_status(
     tx.commit().map_err(|e| e.to_string())
 }
 
+#[derive(Serialize, Clone)]
+struct ReminderNotice {
+    reminder_id: String,
+    task_id: String,
+    title: String,
+    scheduled_at: i64,
+}
+
+#[derive(Serialize)]
+struct ReminderRecord {
+    id: String,
+    task_id: String,
+    task_title: String,
+    next_fire_at: Option<i64>,
+    lead_minutes: Option<i64>,
+    is_enabled: bool,
+}
+
+#[tauri::command]
+fn create_reminder(
+    db: State<'_, storage::DbState>,
+    task_id: String,
+    due_at: i64,
+    lead_minutes: Option<i64>,
+) -> Result<String, String> {
+    let lead = lead_minutes.unwrap_or(0).clamp(0, 10080);
+    let fire_at = due_at.saturating_sub(lead.saturating_mul(60));
+    let now = now_unix();
+    let id = uuid::Uuid::new_v4().to_string();
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+        params![due_at, now, task_id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Task not found".to_string()); }
+    connection.execute(
+        "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'local', 1, ?6, ?7, ?7)",
+        params![id, task_id, if lead > 0 { "before_due" } else { "due_time" }, due_at, lead, fire_at, now],
+    ).map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.lead_minutes, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id ORDER BY r.next_fire_at"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(ReminderRecord {
+        id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
+        next_fire_at: row.get(3)?, lead_minutes: row.get(4)?, is_enabled: row.get(5)?,
+    })).map_err(|e| e.to_string())?;
+    let mut reminders = Vec::new();
+    for row in rows { reminders.push(row.map_err(|e| e.to_string())?); }
+    Ok(reminders)
+}
+
+fn start_reminder_scheduler(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        let state = app.state::<storage::DbState>();
+        let due_notices = if let Ok(mut connection) = state.0.lock() {
+            let now = now_unix();
+            let mut notices = Vec::new();
+            let items = match connection.prepare(
+                "SELECT r.id, r.task_id, t.title, r.next_fire_at FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
+            ) {
+                Ok(mut statement) => statement.query_map(params![now], |row| Ok((
+                    row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
+                ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            if let Ok(tx) = connection.transaction() {
+                for (reminder_id, task_id, title, scheduled_at) in items {
+                    let occurrence_key = scheduled_at.to_string();
+                    let inserted = tx.execute(
+                        "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+                        params![uuid::Uuid::new_v4().to_string(), reminder_id, occurrence_key, scheduled_at, now],
+                    ).unwrap_or(0);
+                    if inserted > 0 {
+                        let _ = tx.execute(
+                            "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
+                            params![now, reminder_id],
+                        );
+                        notices.push(ReminderNotice { reminder_id, task_id, title, scheduled_at });
+                    }
+                }
+                let _ = tx.commit();
+            }
+            notices
+        } else {
+            Vec::new()
+        };
+
+        for notice in due_notices {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app.notification().builder()
+                .title("Tick Note · 任务提醒")
+                .body(notice.title.clone())
+                .show();
+            let _ = app.emit("reminder-fired", notice);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    });
+}
+
 #[tauri::command]
 fn set_current_window_pin(
     window: tauri::WebviewWindow,
@@ -270,6 +376,7 @@ fn show_management_center(app: AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().expect("Unable to resolve app data directory");
             std::fs::create_dir_all(&app_data_dir).expect("Unable to create app data directory");
@@ -329,6 +436,8 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+
+            start_reminder_scheduler(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -338,6 +447,8 @@ pub fn run() {
             create_task,
             list_tasks,
             update_task_status,
+            create_reminder,
+            list_reminders,
             set_current_window_pin,
             hide_current_window,
             show_management_center
