@@ -79,6 +79,27 @@ fn create_note_window(
 }
 
 #[tauri::command]
+fn update_note_appearance(
+    db: State<'_, storage::DbState>,
+    id: String,
+    color_theme: String,
+    opacity: f64,
+    font_size: i64,
+) -> Result<(), String> {
+    let allowed_themes = ["cream", "mint", "blue", "lilac", "coral", "dark"];
+    if !allowed_themes.contains(&color_theme.as_str()) { return Err("Unsupported note theme".to_string()); }
+    if !(0.25..=1.0).contains(&opacity) { return Err("Opacity must be between 0.25 and 1.0".to_string()); }
+    if !(10..=28).contains(&font_size) { return Err("Font size must be between 10 and 28".to_string()); }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE notes SET color_theme = ?1, opacity = ?2, font_size = ?3, updated_at = ?4 WHERE id = ?5 AND deleted_at IS NULL",
+        params![color_theme, opacity, font_size, now_unix(), id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Note not found".to_string()); }
+    Ok(())
+}
+
+#[tauri::command]
 fn save_note(
     db: State<'_, storage::DbState>,
     id: String,
@@ -683,6 +704,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             create_note_window,
             save_note,
+            update_note_appearance,
             list_notes,
             create_task,
             get_task,
