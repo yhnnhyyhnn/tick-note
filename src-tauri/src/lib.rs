@@ -863,13 +863,13 @@ fn create_snooze_execution(
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     let (reminder_id, delivery_status, enabled, task_status, deleted_at): (String, String, bool, String, Option<i64>) =
         tx.query_row(
-            "SELECT e.reminder_id, r.task_id, e.delivery_status, r.is_enabled, t.status, t.deleted_at
+            "SELECT e.reminder_id, e.delivery_status, r.is_enabled, t.status, t.deleted_at
              FROM reminder_executions e
              JOIN reminders r ON r.id = e.reminder_id
              JOIN tasks t ON t.id = r.task_id
              WHERE e.id = ?1",
             params![source_execution_id],
-            |row| Ok((row.get(0)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         ).map_err(|_| "Reminder occurrence not found".to_string())?;
     if !enabled || deleted_at.is_some() || !["todo", "in_progress"].contains(&task_status.as_str()) {
         return Err("Snooze is unavailable for paused reminders or inactive tasks".to_string());
@@ -1147,8 +1147,8 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
         WebviewUrl::App(format!("index.html?surface=reminder&id={}&execution_id={}", notice.task_id, notice.execution_id).into()),
     )
     .title("Tick Note · 任务提醒")
-    .inner_size(360.0, 190.0)
-    .min_inner_size(320.0, 170.0)
+    .inner_size(430.0, 250.0)
+    .min_inner_size(360.0, 230.0)
     .center()
     .decorations(false)
     .always_on_top(true)
@@ -1919,5 +1919,49 @@ mod reminder_snooze_tests {
         ).expect("source retry should be readable");
         assert_eq!(status, "skipped");
         assert_eq!(next_attempt, None);
+    }
+}
+
+#[cfg(test)]
+mod reminder_snooze_persistence_tests {
+    use super::create_snooze_execution;
+    use crate::storage;
+    use std::path::PathBuf;
+
+    #[test]
+    fn snooze_is_persisted_across_database_reopen() {
+        let path: PathBuf = std::env::temp_dir()
+            .join(format!("tick-note-snooze-{}.sqlite", uuid::Uuid::new_v4()));
+        {
+            let mut connection = storage::open(&path).expect("database should initialize");
+            connection.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('task-1', 'Persistent snooze', 'todo', 1, 1)",
+                [],
+            ).expect("task should be inserted");
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at)
+                 VALUES ('reminder-1', 'task-1', 'recurring', 1000, 0, 'daily', 'local', 1, 1000, 1, 1)",
+                [],
+            ).expect("reminder should be inserted");
+            connection.execute(
+                "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+                 VALUES ('source-1', 'reminder-1', '1000', 1000, 1000, 'delivered')",
+                [],
+            ).expect("source occurrence should be inserted");
+            create_snooze_execution(&mut connection, "source-1", 30, 2_000)
+                .expect("snooze should be created");
+        }
+        {
+            let connection = storage::open(&path).expect("database should reopen");
+            let (status, scheduled_at): (String, i64) = connection.query_row(
+                "SELECT status, scheduled_at FROM reminder_snoozes",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).expect("snooze should survive restart");
+            assert_eq!(status, "pending");
+            assert_eq!(scheduled_at, 3_800);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
     }
 }
