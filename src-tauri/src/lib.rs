@@ -392,6 +392,10 @@ fn update_task_details(
     if status == "completed" || status == "cancelled" {
         tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
             .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
+            params![id],
+        ).map_err(|e| e.to_string())?;
     }
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'details_updated', ?3, ?4)",
@@ -457,6 +461,10 @@ fn update_task_status(
     if status == "completed" || status == "cancelled" {
         tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
             .map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
+            params![id],
+        ).map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -473,6 +481,10 @@ fn soft_delete_task(db: State<'_, storage::DbState>, id: String) -> Result<(), S
     if changed == 0 { return Err("Task not found or already deleted".to_string()); }
     tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
         .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
+        params![id],
+    ).map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'deleted', ?3, '{}')",
         params![uuid::Uuid::new_v4().to_string(), id, now],
@@ -784,10 +796,19 @@ fn set_reminder_enabled(
             return Err("This reminder has no future occurrence; update the task due date first".to_string());
         }
     }
-    let changed = connection.execute(
+    let mut connection = connection;
+    let tx = connection.unchecked_transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
         "UPDATE reminders SET is_enabled = ?1, updated_at = ?2 WHERE id = ?3",
         params![enabled, now, id],
     ).map_err(|e| e.to_string())?;
+    if !enabled {
+        tx.execute(
+            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT id FROM reminder_executions WHERE reminder_id = ?1)",
+            params![id],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Reminder not found".to_string()); }
     Ok(())
 }
@@ -827,7 +848,83 @@ fn update_reminder_schedule(
         "UPDATE reminders SET trigger_at = ?1, lead_minutes = ?2, recurrence_rule = ?3, next_fire_at = ?4, updated_at = ?5 WHERE id = ?6",
         params![due_at, lead, recurrence_rule, next_fire_at, now, id],
     ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT id FROM reminder_executions WHERE reminder_id = ?1)",
+        params![id],
+    ).map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
+}
+
+fn create_snooze_execution(
+    connection: &mut rusqlite::Connection,
+    source_execution_id: &str,
+    delay_minutes: i64,
+    now: i64,
+) -> Result<i64, String> {
+    if ![5, 15, 30, 60, 1440].contains(&delay_minutes) {
+        return Err("Unsupported snooze interval".to_string());
+    }
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let (reminder_id, delivery_status, enabled, task_status, deleted_at): (String, String, bool, String, Option<i64>) =
+        tx.query_row(
+            "SELECT e.reminder_id, e.delivery_status, r.is_enabled, t.status, t.deleted_at
+             FROM reminder_executions e
+             JOIN reminders r ON r.id = e.reminder_id
+             JOIN tasks t ON t.id = r.task_id
+             WHERE e.id = ?1",
+            params![source_execution_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).map_err(|_| "Reminder occurrence not found".to_string())?;
+    if !enabled || deleted_at.is_some() || !["todo", "in_progress"].contains(&task_status.as_str()) {
+        return Err("Snooze is unavailable for paused reminders or inactive tasks".to_string());
+    }
+    if delivery_status == "skipped" {
+        return Err("This reminder occurrence can no longer be snoozed".to_string());
+    }
+    let scheduled_at = now.saturating_add(delay_minutes.saturating_mul(60));
+    let snooze_id = uuid::Uuid::new_v4().to_string();
+    let snoozed_execution_id = uuid::Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+        params![snoozed_execution_id, reminder_id, format!("snooze:{snooze_id}"), scheduled_at, now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+         VALUES (?1, 0, ?2, ?3)",
+        params![snoozed_execution_id, scheduled_at, now],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
+        params![snooze_id, source_execution_id, snoozed_execution_id, scheduled_at, now],
+    ).map_err(|e| {
+        if e.to_string().contains("UNIQUE") {
+            "This reminder occurrence already has an active snooze".to_string()
+        } else { e.to_string() }
+    })?;
+    if delivery_status == "pending" {
+        tx.execute(
+            "UPDATE reminder_executions SET delivery_status = 'skipped' WHERE id = ?1",
+            params![source_execution_id],
+        ).map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id = ?2",
+            params![now, source_execution_id],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(scheduled_at)
+}
+
+#[tauri::command]
+fn snooze_reminder_occurrence(
+    db: State<'_, storage::DbState>,
+    execution_id: String,
+    delay_minutes: i64,
+) -> Result<i64, String> {
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    create_snooze_execution(&mut connection, &execution_id, delay_minutes, now_unix())
 }
 
 #[tauri::command]
@@ -955,9 +1052,11 @@ fn start_reminder_scheduler(app: AppHandle) {
                      JOIN reminder_delivery_state s ON s.execution_id = e.id
                      JOIN reminders r ON r.id = e.reminder_id
                      JOIN tasks t ON t.id = r.task_id
+                     LEFT JOIN reminder_snoozes snooze ON snooze.snoozed_execution_id = e.id
                      WHERE e.delivery_status = 'pending' AND s.attempt_count < 3
                        AND s.next_attempt_at IS NOT NULL AND s.next_attempt_at <= ?1
                        AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL
+                       AND (snooze.id IS NULL OR (snooze.status = 'pending' AND r.is_enabled = 1))
                      ORDER BY s.next_attempt_at LIMIT 100"
                 ) {
                     Ok(mut statement) => statement.query_map(params![now], |row| Ok((
@@ -1011,6 +1110,13 @@ fn start_reminder_scheduler(app: AppHandle) {
                     "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
                     params![error, now_unix(), notice.execution_id],
                 );
+                if delivered || notice.attempt_count >= 3 {
+                    let snooze_status = if delivered { "delivered" } else { "failed" };
+                    let _ = connection.execute(
+                        "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
+                        params![snooze_status, notice.execution_id],
+                    );
+                }
             }
             let _ = app.emit("reminder-delivery-status", notice.clone());
             if notice.attempt_count == 1 {
@@ -1033,7 +1139,7 @@ fn close_current_window(window: tauri::WebviewWindow) -> Result<(), String> {
 }
 
 fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
-    let label = format!("reminder-{}", notice.reminder_id);
+    let label = format!("reminder-{}-{}", notice.reminder_id, notice.execution_id);
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.show();
         let _ = existing.set_focus();
@@ -1042,11 +1148,11 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
     let _ = WebviewWindowBuilder::new(
         app,
         &label,
-        WebviewUrl::App(format!("index.html?surface=reminder&id={}", notice.task_id).into()),
+        WebviewUrl::App(format!("index.html?surface=reminder&id={}&execution_id={}", notice.task_id, notice.execution_id).into()),
     )
     .title("Tick Note · 任务提醒")
-    .inner_size(360.0, 190.0)
-    .min_inner_size(320.0, 170.0)
+    .inner_size(430.0, 250.0)
+    .min_inner_size(360.0, 230.0)
     .center()
     .decorations(false)
     .always_on_top(true)
@@ -1399,6 +1505,7 @@ pub fn run() {
             restore_task,
             permanently_delete_task,
             open_task_from_reminder,
+            snooze_reminder_occurrence,
             close_current_window,
             get_dashboard_stats,
             create_reminder,
@@ -1708,3 +1815,157 @@ mod backup_restore_tests {
     }
 }
 
+
+#[cfg(test)]
+mod reminder_snooze_tests {
+    use super::create_snooze_execution;
+    use crate::storage;
+    use std::path::Path;
+
+    fn seeded_database() -> rusqlite::Connection {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('task-1', 'Snooze me', 'todo', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-1', 'task-1', 'recurring', 1000, 0, 'daily', 'local', 1, 1000, 1, 1)",
+            [],
+        ).expect("recurring reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('source-1', 'reminder-1', '1000', 1000, 1000, 'delivered')",
+            [],
+        ).expect("source occurrence should be inserted");
+        connection
+    }
+
+    #[test]
+    fn snoozing_creates_independent_occurrence_without_shifting_recurrence() {
+        let mut connection = seeded_database();
+        let next_fire_before: i64 = connection.query_row(
+            "SELECT next_fire_at FROM reminders WHERE id = 'reminder-1'", [], |row| row.get(0),
+        ).expect("next recurrence should be readable");
+
+        let scheduled = create_snooze_execution(&mut connection, "source-1", 15, 2_000)
+            .expect("valid snooze should be created");
+        let next_fire_after: i64 = connection.query_row(
+            "SELECT next_fire_at FROM reminders WHERE id = 'reminder-1'", [], |row| row.get(0),
+        ).expect("next recurrence should remain readable");
+        let (status, delay): (String, i64) = connection.query_row(
+            "SELECT s.status, e.scheduled_at FROM reminder_snoozes s
+             JOIN reminder_executions e ON e.id = s.snoozed_execution_id
+             WHERE s.source_execution_id = 'source-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("snooze should be persisted");
+
+        assert_eq!(scheduled, 2_900);
+        assert_eq!(delay, scheduled);
+        assert_eq!(status, "pending");
+        assert_eq!(next_fire_after, next_fire_before, "snooze must not move the recurring schedule");
+    }
+
+    #[test]
+    fn duplicate_active_snooze_is_rejected_and_invalid_interval_is_rejected() {
+        let mut connection = seeded_database();
+        create_snooze_execution(&mut connection, "source-1", 5, 2_000)
+            .expect("first snooze should be created");
+        let duplicate = create_snooze_execution(&mut connection, "source-1", 15, 2_001)
+            .expect_err("second active snooze for the same occurrence must be rejected");
+        let invalid = create_snooze_execution(&mut connection, "source-1", 7, 2_002)
+            .expect_err("unsupported interval must be rejected");
+
+        assert!(duplicate.contains("already has an active snooze"));
+        assert!(invalid.contains("Unsupported snooze interval"));
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_snoozes WHERE source_execution_id = 'source-1' AND status = 'pending'",
+            [], |row| row.get(0),
+        ).expect("active snooze count should be readable");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn snooze_is_rejected_for_inactive_tasks_and_paused_reminders() {
+        let mut connection = seeded_database();
+        connection.execute("UPDATE tasks SET status = 'completed' WHERE id = 'task-1'", [])
+            .expect("task should complete");
+        let inactive = create_snooze_execution(&mut connection, "source-1", 5, 2_000)
+            .expect_err("completed task cannot be snoozed");
+        assert!(inactive.contains("inactive tasks"));
+
+        connection.execute("UPDATE tasks SET status = 'todo' WHERE id = 'task-1'", [])
+            .expect("task should reactivate");
+        connection.execute("UPDATE reminders SET is_enabled = 0 WHERE id = 'reminder-1'", [])
+            .expect("reminder should pause");
+        let paused = create_snooze_execution(&mut connection, "source-1", 5, 2_000)
+            .expect_err("paused reminder cannot be snoozed");
+        assert!(paused.contains("paused reminders"));
+    }
+
+    #[test]
+    fn snoozing_pending_delivery_cancels_the_original_retry() {
+        let mut connection = seeded_database();
+        connection.execute(
+            "UPDATE reminder_executions SET delivery_status = 'pending' WHERE id = 'source-1'", [],
+        ).expect("source should become pending");
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+             VALUES ('source-1', 1, 2_000, 2_000)", [],
+        ).expect("source retry state should be inserted");
+
+        create_snooze_execution(&mut connection, "source-1", 15, 2_000)
+            .expect("pending delivery can be snoozed");
+        let (status, next_attempt): (String, Option<i64>) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at FROM reminder_executions e
+             JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.id = 'source-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("source retry should be readable");
+        assert_eq!(status, "skipped");
+        assert_eq!(next_attempt, None);
+    }
+}
+
+#[cfg(test)]
+mod reminder_snooze_persistence_tests {
+    use super::create_snooze_execution;
+    use crate::storage;
+    use std::path::PathBuf;
+
+    #[test]
+    fn snooze_is_persisted_across_database_reopen() {
+        let path: PathBuf = std::env::temp_dir()
+            .join(format!("tick-note-snooze-{}.sqlite", uuid::Uuid::new_v4()));
+        {
+            let mut connection = storage::open(&path).expect("database should initialize");
+            connection.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('task-1', 'Persistent snooze', 'todo', 1, 1)",
+                [],
+            ).expect("task should be inserted");
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at)
+                 VALUES ('reminder-1', 'task-1', 'recurring', 1000, 0, 'daily', 'local', 1, 1000, 1, 1)",
+                [],
+            ).expect("reminder should be inserted");
+            connection.execute(
+                "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+                 VALUES ('source-1', 'reminder-1', '1000', 1000, 1000, 'delivered')",
+                [],
+            ).expect("source occurrence should be inserted");
+            create_snooze_execution(&mut connection, "source-1", 30, 2_000)
+                .expect("snooze should be created");
+        }
+        {
+            let connection = storage::open(&path).expect("database should reopen");
+            let (status, scheduled_at): (String, i64) = connection.query_row(
+                "SELECT status, scheduled_at FROM reminder_snoozes",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).expect("snooze should survive restart");
+            assert_eq!(status, "pending");
+            assert_eq!(scheduled_at, 3_800);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+    }
+}
