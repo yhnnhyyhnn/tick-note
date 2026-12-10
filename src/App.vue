@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -18,11 +18,24 @@ const tasks = ref([
   { id: 3, text: "梳理提醒调度边界", done: false, due: "明天 10:00" }
 ]);
 const completed = computed(() => tasks.value.filter((task) => task.done).length);
+const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
+const noteSearch = ref("");
+const filteredNotes = computed(() => notes.value.filter((note) => (note.title + " " + note.content).toLowerCase().includes(noteSearch.value.toLowerCase())));
 let saveTimer: number | undefined;
 
+async function loadNotes() {
+  try { notes.value = await invoke("list_notes"); }
+  catch (error) { console.warn("Notes are loaded from SQLite in the Tauri desktop runtime", error); }
+}
 async function createNote() {
-  try { await invoke("create_note_window", { noteId: crypto.randomUUID() }); }
-  catch (error) { console.error(error); window.alert("请在 Tauri 桌面模式中运行以创建原生便签窗口。"); }
+  try {
+    await invoke("create_note_window", { noteId: crypto.randomUUID() });
+    await loadNotes();
+  } catch (error) { console.error(error); window.alert("请在 Tauri 桌面模式中运行以创建原生便签窗口。"); }
+}
+async function openNoteWindow(id: string) {
+  try { await invoke("create_note_window", { noteId: id }); }
+  catch (error) { console.error("Unable to open note window", error); }
 }
 async function togglePin() {
   pinned.value = !pinned.value;
@@ -51,6 +64,7 @@ function markEditing() {
 }
 onMounted(async () => {
   document.body.dataset.surface = isNoteWindow ? "note" : "manager";
+  if (!isNoteWindow) await loadNotes();
   if (isNoteWindow) {
     try {
       const records = await invoke<Array<{id:string;title:string;content:string}>>("list_notes");
@@ -59,6 +73,7 @@ onMounted(async () => {
     } catch (error) { console.warn("Note loading is available in the Tauri desktop runtime", error); }
   }
 });
+watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
 onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); });
 </script>
 
@@ -114,6 +129,12 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
             <article class="panel trend-panel"><div class="panel-heading"><div><h2>本周完成趋势</h2><p>任务完成数量</p></div><button class="select-pill">本周⌄</button></div><div class="chart-placeholder"><div v-for="(height,index) in [32,54,42,72,48,88,62]" :key="index" class="bar-column"><i :style="{height:height+'%'}"></i><small>{{['一','二','三','四','五','六','日'][index]}}</small></div></div></article>
           </div>
           <article class="panel quick-panel"><div class="panel-heading"><div><h2>最近便签</h2><p>继续上次的记录</p></div><button class="text-button" @click="activeNav='notes'">全部便签 →</button></div><div class="note-cards"><div class="mini-note cream"><span>工作计划</span><strong>本周重点工作与里程碑整理</strong><small>今天 09:20 更新</small></div><div class="mini-note mint"><span>灵感记录</span><strong>把桌面体验做得更轻、更自然</strong><small>昨天 18:42 更新</small></div><div class="mini-note lilac"><span>学习清单</span><strong>Rust 所有权与异步任务</strong><small>昨天 15:10 更新</small></div></div></article>
+        </template>
+        <template v-else-if="activeNav==='notes'">
+          <div class="page-heading"><div><div class="date-label">YOUR PERSONAL NOTES</div><h1>我的便签</h1><p>所有桌面便签都在这里集中管理。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
+          <div class="notes-toolbar"><input v-model="noteSearch" class="notes-search" placeholder="搜索便签标题或内容…" /><span>{{ filteredNotes.length }} 张便签</span></div>
+          <div v-if="filteredNotes.length" class="managed-note-grid"><button v-for="note in filteredNotes" :key="note.id" class="managed-note" @click="openNoteWindow(note.id)"><strong>{{ note.title || "未命名便签" }}</strong><p>{{ note.content || "暂无内容" }}</p><small>更新于 {{ new Date(note.updated_at * 1000).toLocaleString() }}</small></button></div>
+          <article v-else class="panel placeholder-panel"><div class="placeholder-icon">▤</div><h2>{{ noteSearch ? "没有找到匹配的便签" : "还没有便签" }}</h2><p>{{ noteSearch ? "尝试更换搜索关键词。" : "创建第一张桌面便签，随时记录灵感和任务。" }}</p><button class="primary-button" @click="createNote">创建第一张便签</button></article>
         </template>
         <template v-else>
           <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>{{activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析'}}</h1><p>此页面正在按产品规格逐步实现。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
