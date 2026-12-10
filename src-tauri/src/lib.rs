@@ -959,7 +959,14 @@ fn backup_database(db: State<'_, storage::DbState>, destination: String) -> Resu
 }
 
 #[tauri::command]
-fn restore_database(db: State<'_, storage::DbState>, source_path: String) -> Result<(), String> {
+fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<(), String> {
+    let note_windows: Vec<_> = app.webview_windows().into_values()
+        .filter(|window| window.label().starts_with("note-"))
+        .collect();
+    if note_windows.iter().any(|window| window.is_visible().unwrap_or(false)) {
+        return Err("恢复备份前，请先隐藏所有桌面便签，避免覆盖尚未保存的内容。".to_string());
+    }
+
     let path = std::path::PathBuf::from(source_path);
     if !path.is_file() { return Err("Backup file does not exist".to_string()); }
     if path == db.1 { return Err("Cannot restore from the active database file".to_string()); }
@@ -972,6 +979,12 @@ fn restore_database(db: State<'_, storage::DbState>, source_path: String) -> Res
     let mut destination = db.0.lock().map_err(|e| e.to_string())?;
     let backup = rusqlite::backup::Backup::new(&source, &mut *destination).map_err(|e| e.to_string())?;
     backup.run_to_completion(5, std::time::Duration::from_millis(250), None).map_err(|e| e.to_string())?;
+    drop(destination);
+
+    // Existing hidden note webviews still hold their pre-restore content in memory.
+    // Destroy them so a later reopen always reads the restored database.
+    for window in note_windows { let _ = window.destroy(); }
+    restore_note_windows(&app);
     Ok(())
 }
 
