@@ -648,6 +648,10 @@ pub fn run() {
             get_dashboard_stats,
             create_reminder,
             list_reminders,
+            backup_database,
+            restore_database,
+            get_autostart_enabled,
+            set_autostart_enabled,
             set_current_window_pin,
             hide_current_window,
             show_management_center
