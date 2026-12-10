@@ -1,5 +1,16 @@
 # Windows Release Acceptance Checklist
 
+## Latest CI installer artifact (2026-12-10)
+
+- Workflow run: [48485341470](https://github.com/yhnnhyyhnn/tick-note/actions/runs/48485341470)
+- Artifact: `tick-note-windows-installers` (available until 2026-12-24)
+- NSIS: `Tick Note_0.1.0_x64-setup.exe`
+  - SHA-256: `ab9090f8761450ff7f2905a3d055d1586e96ee513e335172be7db2286da95984`
+- MSI: `Tick Note_0.1.0_x64_en-US.msi`
+  - SHA-256: `9ec0f7c0e97846edfcf0edeb52812b81bbd5a5ccdb631e1507ce3d55bc1d420`
+
+These packages were produced by the Windows CI bundler and their file formats were inspected. They have not yet passed interactive install, upgrade, uninstall, or runtime acceptance.
+
 Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. Record the exact artifact name, commit SHA, Windows edition/build, display scaling, monitor layout, and timezone for each test run.
 
 ## Test environment
