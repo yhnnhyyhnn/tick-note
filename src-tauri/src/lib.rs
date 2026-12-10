@@ -936,12 +936,17 @@ fn delete_reminder(db: State<'_, storage::DbState>, id: String) -> Result<(), St
     Ok(())
 }
 
-fn resolve_local_datetime(
+fn resolve_local_datetime_with<Tz, F>(
     mut local_time: chrono::NaiveDateTime,
-) -> Option<chrono::DateTime<chrono::Local>> {
-    use chrono::{Duration, LocalResult, TimeZone};
+    mut resolve: F,
+) -> Option<chrono::DateTime<Tz>>
+where
+    Tz: chrono::TimeZone,
+    F: FnMut(&chrono::NaiveDateTime) -> chrono::LocalResult<chrono::DateTime<Tz>>,
+{
+    use chrono::{Duration, LocalResult};
     for _ in 0..=180 {
-        match chrono::Local.from_local_datetime(&local_time) {
+        match resolve(&local_time) {
             LocalResult::Single(value) => return Some(value),
             LocalResult::Ambiguous(first, second) => {
                 return Some(if first.timestamp() <= second.timestamp() { first } else { second });
@@ -954,6 +959,13 @@ fn resolve_local_datetime(
         }
     }
     None
+}
+
+fn resolve_local_datetime(
+    local_time: chrono::NaiveDateTime,
+) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::TimeZone;
+    resolve_local_datetime_with(local_time, |value| chrono::Local.from_local_datetime(value))
 }
 
 fn reminder_recurrence_anchor(trigger_at: i64, lead_minutes: i64) -> i64 {
@@ -1972,8 +1984,8 @@ mod reminder_snooze_persistence_tests {
 
 #[cfg(test)]
 mod recurrence_calendar_boundary_tests {
-    use super::{next_recurrence_after, reminder_recurrence_anchor};
-    use chrono::{Local, NaiveDate, NaiveTime, TimeZone};
+    use super::{next_recurrence_after, reminder_recurrence_anchor, resolve_local_datetime_with};
+    use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveTime, TimeZone, Timelike};
 
     fn local_timestamp(year: i32, month: u32, day: u32, hour: u32) -> i64 {
         let date = NaiveDate::from_ymd_opt(year, month, day).expect("valid calendar date");
@@ -1982,6 +1994,38 @@ mod recurrence_calendar_boundary_tests {
             .earliest()
             .expect("test date should be representable in local timezone")
             .timestamp()
+    }
+
+
+    #[test]
+    fn nonexistent_dst_wall_time_advances_to_first_valid_minute() {
+        let date = NaiveDate::from_ymd_opt(2026, 3, 8).expect("valid date");
+        let requested = date.and_hms_opt(2, 0, 0).expect("valid wall time");
+        let first_valid = requested + chrono::Duration::minutes(60);
+        let offset = FixedOffset::east_opt(-5 * 3600).expect("valid offset");
+        let resolved = resolve_local_datetime_with(requested, |candidate| {
+            if *candidate < first_valid {
+                chrono::LocalResult::None
+            } else {
+                chrono::LocalResult::Single(offset.from_local_datetime(candidate).single().expect("fixed offset resolves"))
+            }
+        }).expect("gap should resolve within retry window");
+
+        assert_eq!(resolved.naive_local(), first_valid);
+    }
+
+    #[test]
+    fn ambiguous_dst_wall_time_selects_the_earlier_instant() {
+        let offset = FixedOffset::east_opt(0).expect("valid offset");
+        let first: DateTime<FixedOffset> = offset.timestamp_opt(1_000, 0).single().expect("first instant");
+        let second: DateTime<FixedOffset> = offset.timestamp_opt(2_000, 0).single().expect("second instant");
+        let requested = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .expect("valid date").and_hms_opt(1, 30, 0).expect("valid wall time");
+        let resolved = resolve_local_datetime_with(requested, |_| {
+            chrono::LocalResult::Ambiguous(second, first)
+        }).expect("ambiguous time should resolve");
+
+        assert_eq!(resolved.timestamp(), 1_000);
     }
 
     #[test]
