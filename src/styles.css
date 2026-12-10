@@ -127,3 +127,20 @@
   .reminder-manage-row { flex-wrap: wrap; }
   .reminder-manage-main { flex-basis: 100%; }
 }
+
+
+.task-tag-picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 12px 0;
+}
+.task-tag-picker > span { width: 100%; color: #7c8491; font-size: 12px; }
+.tag-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #596170; }
+.tag-check input { accent-color: #8c79b8; }
+.tag-check i, .task-tag-chip { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.task-tag-chip { width: auto; height: auto; border-radius: 999px; padding: 3px 8px; font-size: 10px; white-space: nowrap; }
+.task-tag-chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.tag-manage-actions { display: flex; gap: 8px; }
+.tag-rename-input { width: 150px; padding: 6px 8px; border: 1px solid var(--line, #e7e9ee); border-radius: 7px; }

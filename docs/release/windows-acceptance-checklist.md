@@ -50,6 +50,10 @@ Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. R
 
 ## Tasks and reminders
 
+- [ ] Create, rename, and delete tags in Settings; verify deleting a tag leaves tasks intact.
+- [ ] Assign multiple tags to a task, save, restart, and verify tag associations persist in task list and board views.
+- [ ] Verify deleting a tag removes its task associations without deleting task records.
+
 - [ ] Open reminder management; verify task title, next trigger, recurrence, lead time, and enabled state.
 - [ ] Pause a reminder and verify it no longer fires; resume it and verify the next future occurrence fires.
 - [ ] Delete a reminder and verify it no longer appears or fires.

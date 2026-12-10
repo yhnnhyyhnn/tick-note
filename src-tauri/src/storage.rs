@@ -25,6 +25,62 @@ mod tests {
         assert_eq!(version, 1);
     }
 
+
+
+    #[test]
+    fn deleting_a_tag_cascades_only_its_task_links() {
+        let connection = open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tags (id, name, color) VALUES ('tag-1', 'Planning', '#9a8bc2')",
+            [],
+        ).expect("tag should be inserted");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Example', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO task_tags (task_id, tag_id) VALUES ('task-1', 'tag-1')",
+            [],
+        ).expect("task tag link should be inserted");
+
+        connection.execute("DELETE FROM tags WHERE id = 'tag-1'", [])
+            .expect("tag should be deleted");
+        let remaining: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM task_tags WHERE task_id = 'task-1'",
+            [],
+            |row| row.get(0),
+        ).expect("link count should be readable");
+        let tasks: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id = 'task-1'",
+            [],
+            |row| row.get(0),
+        ).expect("task count should be readable");
+        assert_eq!(remaining, 0, "tag deletion should remove its links");
+        assert_eq!(tasks, 1, "tag deletion must not delete the task");
+    }
+
+    #[test]
+    fn task_cannot_have_duplicate_tag_links() {
+        let connection = open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tags (id, name, color) VALUES ('tag-1', 'Planning', '#9a8bc2')",
+            [],
+        ).expect("tag should be inserted");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Example', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO task_tags (task_id, tag_id) VALUES ('task-1', 'tag-1')",
+            [],
+        ).expect("first link should be inserted");
+        let duplicate = connection.execute(
+            "INSERT INTO task_tags (task_id, tag_id) VALUES ('task-1', 'tag-1')",
+            [],
+        );
+        assert!(duplicate.is_err(), "composite primary key should reject duplicate links");
+    }
+
     #[test]
     fn rejects_invalid_task_status() {
         let connection = open(Path::new(":memory:")).expect("schema should initialize");

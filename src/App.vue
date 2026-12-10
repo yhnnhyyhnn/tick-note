@@ -44,6 +44,14 @@ const newTaskRecurrence = ref("none");
 const newTaskCategory = ref("");
 const categories = ref<Array<{id:string;name:string;color:string;sort_order:number}>>([]);
 const newCategoryName = ref("");
+type TagItem = {id:string;name:string;color:string};
+type TaskTagLink = {task_id:string;id:string;name:string;color:string};
+const tags = ref<TagItem[]>([]);
+const taskTagLinks = ref<TaskTagLink[]>([]);
+const newTagName = ref("");
+const editingTagId = ref("");
+const editingTagName = ref("");
+const editTaskTagIds = ref<string[]>([]);
 const reminderNotice = ref("");
 const reminderTaskTitle = ref("正在加载任务…");
 const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
@@ -73,6 +81,7 @@ function editTask(task: TaskItem) {
   editTaskPriority.value = task.priority;
   editTaskCategory.value = task.category_id ?? "";
   editTaskDue.value = toLocalDateTimeInput(task.due_at);
+  editTaskTagIds.value = taskTagLinks.value.filter(link => link.task_id === task.id).map(link => link.id);
   taskEditError.value = "";
 }
 function cancelTaskEdit() {
@@ -90,12 +99,11 @@ async function saveTaskEdit() {
     await invoke("update_task_details", {
       id: editingTaskId.value, title: cleanTitle, description: editTaskDescription.value,
       status: editTaskStatus.value, priority: editTaskPriority.value,
-      categoryId: editTaskCategory.value || null, dueAt
+      categoryId: editTaskCategory.value || null, dueAt, tagIds: editTaskTagIds.value
     });
     editingTaskId.value = "";
     taskEditError.value = "";
-    await loadTasks();
-    await loadDashboardStats();
+    await Promise.all([loadTasks(), loadTaskTagLinks(), loadDashboardStats()]);
   } catch (error) {
     taskEditError.value = "保存失败：" + String(error);
   }
@@ -280,6 +288,48 @@ async function deleteCategory(id: string) {
   try { await invoke("delete_category", { id }); await loadCategories(); await loadTasks(); }
   catch (error) { backupStatus.value = "分类删除失败：" + String(error); }
 }
+async function loadTags() {
+  try { tags.value = await invoke<TagItem[]>("list_tags"); }
+  catch (error) { backupStatus.value = "标签加载失败：" + String(error); }
+}
+async function loadTaskTagLinks() {
+  try { taskTagLinks.value = await invoke<TaskTagLink[]>("list_task_tag_links"); }
+  catch (error) { backupStatus.value = "任务标签加载失败：" + String(error); }
+}
+function tagsForTask(taskId: string) {
+  return taskTagLinks.value.filter(link => link.task_id === taskId);
+}
+async function createTag() {
+  const name = newTagName.value.trim();
+  if (!name) return;
+  try {
+    await invoke("create_tag", { name, color: "#9a8bc2" });
+    newTagName.value = "";
+    await loadTags();
+  } catch (error) { backupStatus.value = "标签创建失败：" + String(error); }
+}
+function beginRenameTag(tag: TagItem) {
+  editingTagId.value = tag.id;
+  editingTagName.value = tag.name;
+}
+async function saveTagRename() {
+  const name = editingTagName.value.trim();
+  if (!editingTagId.value || !name) return;
+  try {
+    await invoke("rename_tag", { id: editingTagId.value, name });
+    editingTagId.value = "";
+    editingTagName.value = "";
+    await loadTags();
+  } catch (error) { backupStatus.value = "标签重命名失败：" + String(error); }
+}
+async function deleteTag(id: string) {
+  if (!window.confirm("删除标签只会解除任务与该标签的关联，不会删除任务。确定继续吗？")) return;
+  try {
+    await invoke("delete_tag", { id });
+    editTaskTagIds.value = editTaskTagIds.value.filter(tagId => tagId !== id);
+    await Promise.all([loadTags(), loadTaskTagLinks()]);
+  } catch (error) { backupStatus.value = "标签删除失败：" + String(error); }
+}
 async function loadDashboardStats() {
   try { dashboardStats.value = await invoke("get_dashboard_stats"); }
   catch (error) { console.warn("Dashboard metrics are available in the Tauri desktop runtime", error); }
@@ -406,7 +456,7 @@ onMounted(async () => {
   if (!isNoteWindow && !isReminderWindow) {
     await loadNotes();
     await loadTasks();
-    await loadCategories();
+    await Promise.all([loadCategories(), loadTags(), loadTaskTagLinks()]);
     await loadDashboardStats();
     await loadSettings();
     try {
@@ -528,7 +578,7 @@ onBeforeUnmount(() => {
             <span>{{filteredTasks.length}} / {{tasks.length}} 项</span>
           </div>
           <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{filteredTasks.length}} 项匹配 · {{completed}} 项已完成</p></div></div>
-            <div v-if="filteredTasks.length"><div v-for="task in filteredTasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button><button class="text-button task-trash-button" @click="moveTaskToTrash(task.id)">删除</button></div></div>
+            <div v-if="filteredTasks.length"><div v-for="task in filteredTasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span v-for="tag in tagsForTask(task.id)" :key="tag.id" class="task-tag-chip" :style="{background:tag.color+'22',color:tag.color}">{{tag.name}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button><button class="text-button task-trash-button" @click="moveTaskToTrash(task.id)">删除</button></div></div>
             <div v-else class="empty-tasks">{{tasks.length ? "没有符合当前搜索和筛选条件的任务。" : "还没有任务，先添加一件要做的事吧。"}}</div>
             <form v-if="editingTaskId" class="task-edit-panel" @submit.prevent="saveTaskEdit">
               <div class="panel-heading"><div><h2>编辑任务</h2><p>修改后会同步更新本地任务记录和关联提醒。</p></div><button type="button" class="text-button" @click="cancelTaskEdit">取消</button></div>
@@ -540,11 +590,18 @@ onBeforeUnmount(() => {
                 <select v-model="editTaskCategory"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select>
                 <input v-model="editTaskDue" type="datetime-local" aria-label="截止时间"/>
               </div>
+              <div v-if="tags.length" class="task-tag-picker">
+                <span>任务标签</span>
+                <label v-for="tag in tags" :key="tag.id" class="tag-check">
+                  <input v-model="editTaskTagIds" type="checkbox" :value="tag.id"/>
+                  <i :style="{background:tag.color}"></i>{{tag.name}}
+                </label>
+              </div>
               <p v-if="taskEditError" class="task-edit-error">{{taskEditError}}</p>
               <div class="task-edit-actions"><button type="button" class="secondary-button" @click="cancelTaskEdit">取消</button><button type="submit" class="primary-button">保存修改</button></div>
             </form>
           </article>
-          <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
+          <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><div class="task-tag-chip-row"><span v-for="tag in tagsForTask(task.id)" :key="tag.id" class="task-tag-chip" :style="{background:tag.color+'22',color:tag.color}">{{tag.name}}</span></div><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
         </template>
         <template v-else-if="activeNav==='reminders'">
           <div class="page-heading"><div><div class="date-label">REMINDER MANAGEMENT</div><h1>提醒管理</h1><p>集中查看任务提醒，按需暂停、恢复或删除。</p></div><button class="secondary-button" @click="loadReminders">刷新</button></div>
@@ -595,6 +652,7 @@ onBeforeUnmount(() => {
           <div class="settings-layout">
             <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
             <article class="panel settings-card"><h2>分类管理</h2><form class="category-create-form" @submit.prevent="createCategory"><input v-model="newCategoryName" maxlength="60" placeholder="输入新分类名称…"/><button class="secondary-button" type="submit">添加分类</button></form><div v-for="category in categories" :key="category.id" class="category-manage-row"><span><i class="dot" :style="{background:category.color}"></i>{{category.name}}</span><button @click="deleteCategory(category.id)">删除</button></div></article>
+            <article class="panel settings-card"><h2>标签管理</h2><form class="category-create-form" @submit.prevent="createTag"><input v-model="newTagName" maxlength="40" placeholder="输入新标签名称…"/><button class="secondary-button" type="submit">添加标签</button></form><div v-for="tag in tags" :key="tag.id" class="category-manage-row"><span><i class="dot" :style="{background:tag.color}"></i><template v-if="editingTagId===tag.id"><input v-model="editingTagName" class="tag-rename-input" maxlength="40" @keyup.enter="saveTagRename"/></template><template v-else>{{tag.name}}</template></span><div v-if="editingTagId===tag.id" class="tag-manage-actions"><button @click="saveTagRename">保存</button><button @click="editingTagId=''">取消</button></div><div v-else class="tag-manage-actions"><button @click="beginRenameTag(tag)">重命名</button><button @click="deleteTag(tag.id)">删除</button></div></div><p v-if="!tags.length" class="settings-description">还没有标签。创建标签后，可在任务编辑面板中关联多个标签。</p></article>
             <article class="panel settings-card"><h2>数据备份与恢复</h2><p class="settings-description">数据仅保存在本机。建议定期导出备份，并将备份文件保存到安全位置。</p><div class="backup-actions"><button class="primary-button" @click="exportBackup">导出数据库备份</button><button class="secondary-button" @click="importBackup">从备份恢复</button></div><div v-if="backupStatus" class="backup-status">{{backupStatus}}</div></article>
             <article class="panel settings-card"><h2>关于 Tick Note</h2><div class="setting-row"><div><strong>版本</strong><small>0.1.0 · Windows 桌面版</small></div><span class="setting-fixed">本地优先</span></div></article>
           </div>
