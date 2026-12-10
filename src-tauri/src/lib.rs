@@ -692,6 +692,7 @@ struct ReminderNotice {
     task_id: String,
     title: String,
     scheduled_at: i64,
+    attempt_count: i64,
 }
 
 #[derive(Serialize)]
@@ -704,6 +705,9 @@ struct ReminderRecord {
     lead_minutes: Option<i64>,
     recurrence_rule: Option<String>,
     is_enabled: bool,
+    last_delivery_status: Option<String>,
+    delivery_attempts: Option<i64>,
+    last_delivery_error: Option<String>,
 }
 
 #[tauri::command]
@@ -742,11 +746,16 @@ fn create_reminder(
 fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled,
+            (SELECT e.delivery_status FROM reminder_executions e WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
+            (SELECT s.attempt_count FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
+            (SELECT s.last_error FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1)
+         FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(ReminderRecord {
         id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
         next_fire_at: row.get(3)?, trigger_at: row.get(4)?, lead_minutes: row.get(5)?, recurrence_rule: row.get(6)?, is_enabled: row.get(7)?,
+        last_delivery_status: row.get(8)?, delivery_attempts: row.get(9)?, last_delivery_error: row.get(10)?,
     })).map_err(|e| e.to_string())?;
     let mut reminders = Vec::new();
     for row in rows { reminders.push(row.map_err(|e| e.to_string())?); }
@@ -873,24 +882,41 @@ fn next_recurrence_after(scheduled_at: i64, rule: &str, now: i64) -> Option<i64>
     None
 }
 
+fn reminder_retry_delay_seconds(attempts_made: i64) -> Option<i64> {
+    match attempts_made {
+        1 => Some(5),
+        2 => Some(30),
+        _ => None,
+    }
+}
+
+fn next_reminder_retry_at(attempts_made: i64, now: i64) -> Option<i64> {
+    reminder_retry_delay_seconds(attempts_made).map(|delay| now.saturating_add(delay))
+}
+
 fn start_reminder_scheduler(app: AppHandle) {
     std::thread::spawn(move || loop {
         let state = app.state::<storage::DbState>();
         let due_notices = if let Ok(mut connection) = state.0.lock() {
             let now = now_unix();
             let mut notices = Vec::new();
-            let items = match connection.prepare(
-                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0) FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
+            let due_items = match connection.prepare(
+                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)
+                 FROM reminders r JOIN tasks t ON t.id = r.task_id
+                 WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
+                   AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
             ) {
                 Ok(mut statement) => statement.query_map(params![now], |row| Ok((
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i64>(5)?, row.get::<_, i64>(6)?,
+                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
+
             if let Ok(tx) = connection.transaction() {
-                for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in items {
+                for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
                     let occurrence_key = scheduled_at.to_string();
                     let execution_id = uuid::Uuid::new_v4().to_string();
                     let inserted = tx.execute(
@@ -898,6 +924,10 @@ fn start_reminder_scheduler(app: AppHandle) {
                         params![execution_id, reminder_id, occurrence_key, scheduled_at, now],
                     ).unwrap_or(0);
                     if inserted > 0 {
+                        let _ = tx.execute(
+                            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 0, ?2, ?2)",
+                            params![execution_id, now],
+                        );
                         if let Some(rule) = recurrence_rule.as_deref() {
                             if let Some(next_fire_at) = next_recurrence_after(reminder_recurrence_anchor(trigger_at, lead_minutes), rule, now) {
                                 let _ = tx.execute(
@@ -916,8 +946,44 @@ fn start_reminder_scheduler(app: AppHandle) {
                                 params![now, reminder_id],
                             );
                         }
-                        notices.push(ReminderNotice { reminder_id, execution_id, task_id, title, scheduled_at });
                     }
+                }
+
+                let ready = match tx.prepare(
+                    "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count
+                     FROM reminder_executions e
+                     JOIN reminder_delivery_state s ON s.execution_id = e.id
+                     JOIN reminders r ON r.id = e.reminder_id
+                     JOIN tasks t ON t.id = r.task_id
+                     WHERE e.delivery_status = 'pending' AND s.attempt_count < 3
+                       AND s.next_attempt_at IS NOT NULL AND s.next_attempt_at <= ?1
+                       AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL
+                     ORDER BY s.next_attempt_at LIMIT 100"
+                ) {
+                    Ok(mut statement) => statement.query_map(params![now], |row| Ok((
+                        row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?, row.get::<_, i64>(5)?,
+                    ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+
+                for (execution_id, reminder_id, task_id, title, scheduled_at, attempts_made) in ready {
+                    let attempt_count = attempts_made + 1;
+                    let next_attempt_at = next_reminder_retry_at(attempt_count, now);
+                    let _ = tx.execute(
+                        "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, updated_at = ?3 WHERE execution_id = ?4",
+                        params![attempt_count, next_attempt_at, now, execution_id],
+                    );
+                    if attempt_count >= 3 {
+                        let _ = tx.execute(
+                            "UPDATE reminder_executions SET delivery_status = 'failed' WHERE id = ?1",
+                            params![execution_id],
+                        );
+                    }
+                    notices.push(ReminderNotice {
+                        reminder_id, execution_id, task_id, title, scheduled_at, attempt_count,
+                    });
                 }
                 let _ = tx.commit();
             }
@@ -935,19 +1001,26 @@ fn start_reminder_scheduler(app: AppHandle) {
                 .is_ok();
             let state = app.state::<storage::DbState>();
             if let Ok(connection) = state.0.lock() {
-                let status = if delivered { "delivered" } else { "failed" };
+                let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
+                let error = if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) };
                 let _ = connection.execute(
                     "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
-                    params![status, if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) }, notice.execution_id],
+                    params![status, error, notice.execution_id],
+                );
+                let _ = connection.execute(
+                    "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
+                    params![error, now_unix(), notice.execution_id],
                 );
             }
-            let _ = app.emit("reminder-fired", notice.clone());
-            show_reminder_popup(&app, &notice);
+            let _ = app.emit("reminder-delivery-status", notice.clone());
+            if notice.attempt_count == 1 {
+                let _ = app.emit("reminder-fired", notice.clone());
+                show_reminder_popup(&app, &notice);
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 }
-
 #[tauri::command]
 fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
     show_management_center(app.clone())?;
@@ -1008,11 +1081,39 @@ fn restore_database_connection(
     }
     let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
-    if version != 1 {
+    if version < 1 || version > storage::CURRENT_SCHEMA_VERSION {
         return Err(format!("Unsupported backup schema version: {version}"));
     }
+
+    // Normalize an older backup in memory so restore upgrades it without
+    // modifying the user's original backup file.
+    let mut normalized_source = rusqlite::Connection::open_in_memory()
+        .map_err(|e| e.to_string())?;
     {
-        let backup = rusqlite::backup::Backup::new(source, destination)
+        let backup = rusqlite::backup::Backup::new(source, &mut normalized_source)
+            .map_err(|e| e.to_string())?;
+        backup.run_to_completion(5, std::time::Duration::from_millis(250), None)
+            .map_err(|e| e.to_string())?;
+    }
+    normalized_source.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    storage::migrate(&normalized_source).map_err(|e| e.to_string())?;
+
+    let normalized_integrity: String = normalized_source
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if normalized_integrity != "ok" {
+        return Err(format!("Migrated backup integrity check failed: {normalized_integrity}"));
+    }
+    let normalized_version: i64 = normalized_source
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if normalized_version != storage::CURRENT_SCHEMA_VERSION {
+        return Err(format!("Unsupported backup schema version: {normalized_version}"));
+    }
+
+    {
+        let backup = rusqlite::backup::Backup::new(&normalized_source, destination)
             .map_err(|e| e.to_string())?;
         backup.run_to_completion(5, std::time::Duration::from_millis(250), None)
             .map_err(|e| e.to_string())?;
@@ -1421,6 +1522,107 @@ mod reminder_tests {
 }
 
 #[cfg(test)]
+mod reminder_retry_tests {
+    use super::{next_reminder_retry_at, reminder_retry_delay_seconds};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn retries_use_bounded_backoff_and_stop_after_three_attempts() {
+        assert_eq!(reminder_retry_delay_seconds(1), Some(5));
+        assert_eq!(reminder_retry_delay_seconds(2), Some(30));
+        assert_eq!(reminder_retry_delay_seconds(3), None);
+        assert_eq!(reminder_retry_delay_seconds(4), None);
+        assert_eq!(next_reminder_retry_at(1, 100), Some(105));
+        assert_eq!(next_reminder_retry_at(2, 100), Some(130));
+        assert_eq!(next_reminder_retry_at(3, 100), None);
+    }
+
+    #[test]
+    fn occurrence_execution_is_idempotent_for_the_same_reminder_time() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Task', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-1', 'task-1', 'due_time', 100, 0, 'local', 1, 100, 1, 1)",
+            [],
+        ).expect("reminder should be inserted");
+
+        let first = connection.execute(
+            "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-1', 'reminder-1', '100', 100, 100, 'pending')",
+            [],
+        ).expect("first occurrence should be inserted");
+        let duplicate = connection.execute(
+            "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-2', 'reminder-1', '100', 100, 100, 'pending')",
+            [],
+        ).expect("duplicate occurrence should be ignored");
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_executions WHERE reminder_id = 'reminder-1' AND occurrence_key = '100'",
+            [], |row| row.get(0),
+        ).expect("execution count should be readable");
+
+        assert_eq!(first, 1);
+        assert_eq!(duplicate, 0);
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn terminal_delivery_failure_keeps_retry_state_after_three_attempts() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Task', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-1', 'task-1', 'due_time', 100, 0, 'local', 1, 100, 1, 1)",
+            [],
+        ).expect("reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-1', 'reminder-1', '100', 100, 100, 'pending')",
+            [],
+        ).expect("execution should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+             VALUES ('execution-1', 0, 100, 100)",
+            [],
+        ).expect("delivery state should be inserted");
+
+        for attempt in 1..=3_i64 {
+            connection.execute(
+                "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, last_error = 'notification_delivery_failed', updated_at = 200 WHERE execution_id = 'execution-1'",
+                params![attempt, next_reminder_retry_at(attempt, 200)],
+            ).expect("attempt state should update");
+            if attempt == 3 {
+                connection.execute(
+                    "UPDATE reminder_executions SET delivery_status = 'failed', error_code = 'notification_delivery_failed' WHERE id = 'execution-1'",
+                    [],
+                ).expect("execution should become terminal");
+            }
+        }
+
+        let (attempts, next_attempt): (i64, Option<i64>) = connection.query_row(
+            "SELECT attempt_count, next_attempt_at FROM reminder_delivery_state WHERE execution_id = 'execution-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("retry state should be readable");
+        let status: String = connection.query_row(
+            "SELECT delivery_status FROM reminder_executions WHERE id = 'execution-1'",
+            [], |row| row.get(0),
+        ).expect("delivery status should be readable");
+        assert_eq!(attempts, 3);
+        assert_eq!(next_attempt, None);
+        assert_eq!(status, "failed");
+    }
+}
+
+#[cfg(test)]
 mod backup_restore_tests {
     use super::restore_database_connection;
     use crate::storage;
@@ -1452,6 +1654,36 @@ mod backup_restore_tests {
         ).expect("old row count should be readable");
         assert_eq!(restored_title, "From backup");
         assert_eq!(old_rows, 0, "restore must replace pre-existing destination data");
+    }
+
+    #[test]
+    fn backup_restore_migrates_v1_backup_without_mutating_source() {
+        let source = rusqlite::Connection::open_in_memory().expect("legacy backup should open");
+        source.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .expect("legacy v1 schema should initialize");
+        source.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('legacy-note', 'Legacy backup', 1, 1)",
+            [],
+        ).expect("legacy note should be inserted");
+        let mut destination = storage::open(Path::new(":memory:"))
+            .expect("current destination schema should initialize");
+
+        restore_database_connection(&source, &mut destination)
+            .expect("v1 backup should be migrated and restored");
+
+        let restored_title: String = destination.query_row(
+            "SELECT title FROM notes WHERE id = 'legacy-note'",
+            [], |row| row.get(0),
+        ).expect("legacy note should be restored");
+        let source_version: i64 = source.query_row(
+            "PRAGMA user_version", [], |row| row.get(0),
+        ).expect("source schema version should be readable");
+        let destination_version: i64 = destination.query_row(
+            "PRAGMA user_version", [], |row| row.get(0),
+        ).expect("destination schema version should be readable");
+        assert_eq!(restored_title, "Legacy backup");
+        assert_eq!(source_version, 1, "the original backup must remain unchanged");
+        assert_eq!(destination_version, storage::CURRENT_SCHEMA_VERSION);
     }
 
     #[test]
