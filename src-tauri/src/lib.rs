@@ -560,31 +560,6 @@ fn list_task_tag_links(db: State<'_, storage::DbState>) -> Result<Vec<TaskTagLin
     Ok(links)
 }
 
-#[tauri::command]
-fn set_task_tags(
-    db: State<'_, storage::DbState>,
-    task_id: String,
-    tag_ids: Vec<String>,
-) -> Result<(), String> {
-    if tag_ids.len() > 20 { return Err("每个任务最多关联 20 个标签".to_string()); }
-    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
-    let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let exists: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND deleted_at IS NULL)",
-        params![task_id], |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
-    if !exists { return Err("Task not found".to_string()); }
-    tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![task_id])
-        .map_err(|e| e.to_string())?;
-    let mut inserted: Vec<String> = Vec::new();
-    for tag_id in tag_ids {
-        if inserted.contains(&tag_id) { continue; }
-        tx.execute("INSERT INTO task_tags (task_id, tag_id) VALUES (?1, ?2)", params![task_id, tag_id])
-            .map_err(|e| e.to_string())?;
-        inserted.push(tag_id);
-    }
-    tx.commit().map_err(|e| e.to_string())
-}
 
 #[derive(Serialize)]
 struct DashboardStats {
@@ -1150,7 +1125,6 @@ pub fn run() {
             rename_tag,
             delete_tag,
             list_task_tag_links,
-            set_task_tags,
             list_tasks,
             update_task_status,
             update_task_details,
