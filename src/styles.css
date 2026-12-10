@@ -89,3 +89,41 @@
 .task-trash-button { color: #b45b5b; }
 .trash-task-row { opacity: .92; }
 .trash-task-row .task-text { text-decoration: line-through; color: #858b96; }
+
+
+.task-filter-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0;
+}
+.task-filter-toolbar input,
+.task-filter-toolbar select {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #e7e9ee);
+  border-radius: 10px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+.task-filter-toolbar input { flex: 1; }
+.task-filter-toolbar span { color: #858b96; font-size: 12px; white-space: nowrap; }
+.reminder-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--line, #e7e9ee);
+}
+.reminder-manage-main { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.reminder-manage-main strong { overflow-wrap: anywhere; }
+.reminder-manage-main small { color: #858b96; font-size: 12px; }
+.reminder-state { border-radius: 999px; padding: 4px 9px; background: #f1f2f4; color: #747b87; font-size: 11px; white-space: nowrap; }
+.reminder-state.enabled { background: #e8f5ed; color: #34754d; }
+@media (max-width: 680px) {
+  .task-filter-toolbar { flex-wrap: wrap; }
+  .task-filter-toolbar input { flex-basis: 100%; }
+  .reminder-manage-row { flex-wrap: wrap; }
+  .reminder-manage-main { flex-basis: 100%; }
+}
