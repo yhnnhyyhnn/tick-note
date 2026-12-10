@@ -61,6 +61,7 @@ const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_thi
 let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
 let unlistenNavigateSettings: (() => void) | undefined;
+let unlistenReminderStatus: (() => void) | undefined;
 const selectedTaskId = ref("");
 const editingTaskId = ref("");
 const editTaskTitle = ref("");
@@ -610,6 +611,9 @@ onMounted(async () => {
         activeNav.value = "tasks";
       });
       unlistenNavigateSettings = await listen("navigate-settings", () => { activeNav.value = "settings"; });
+      unlistenReminderStatus = await listen("reminder-delivery-status", () => {
+        if (activeNav.value === "reminders") void loadReminders();
+      });
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
@@ -644,6 +648,7 @@ onBeforeUnmount(() => {
   unlistenReminder?.();
   unlistenNavigateTask?.();
   unlistenNavigateSettings?.();
+  unlistenReminderStatus?.();
 });
 </script>
 
