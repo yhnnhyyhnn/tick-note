@@ -811,6 +811,10 @@ fn resolve_local_datetime(
     None
 }
 
+fn reminder_recurrence_anchor(trigger_at: i64, lead_minutes: i64) -> i64 {
+    trigger_at.saturating_sub(lead_minutes.clamp(0, 10080).saturating_mul(60))
+}
+
 fn next_recurrence_after(scheduled_at: i64, rule: &str, now: i64) -> Option<i64> {
     use chrono::{Duration, Months, TimeZone};
     let anchor = chrono::Local.timestamp_opt(scheduled_at, 0).single()?.naive_local();
@@ -837,16 +841,17 @@ fn start_reminder_scheduler(app: AppHandle) {
             let now = now_unix();
             let mut notices = Vec::new();
             let items = match connection.prepare(
-                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
+                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0) FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
             ) {
                 Ok(mut statement) => statement.query_map(params![now], |row| Ok((
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?, row.get::<_, i64>(6)?,
                 ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
             if let Ok(tx) = connection.transaction() {
-                for (reminder_id, task_id, title, scheduled_at, recurrence_rule) in items {
+                for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in items {
                     let occurrence_key = scheduled_at.to_string();
                     let execution_id = uuid::Uuid::new_v4().to_string();
                     let inserted = tx.execute(
@@ -855,7 +860,7 @@ fn start_reminder_scheduler(app: AppHandle) {
                     ).unwrap_or(0);
                     if inserted > 0 {
                         if let Some(rule) = recurrence_rule.as_deref() {
-                            if let Some(next_fire_at) = next_recurrence_after(scheduled_at, rule, now) {
+                            if let Some(next_fire_at) = next_recurrence_after(reminder_recurrence_anchor(trigger_at, lead_minutes), rule, now) {
                                 let _ = tx.execute(
                                     "UPDATE reminders SET is_enabled = 1, next_fire_at = ?1, last_fired_at = ?2, updated_at = ?2 WHERE id = ?3",
                                     params![next_fire_at, now, reminder_id],
@@ -1320,6 +1325,14 @@ mod reminder_tests {
             chrono::Local.timestamp_opt(march, 0).single().unwrap().day(),
             31
         );
+    }
+
+    #[test]
+    fn recurring_reminder_anchor_keeps_lead_time_offset() {
+        let due_at = 1_800_000_000_i64;
+        assert_eq!(super::reminder_recurrence_anchor(due_at, 15), due_at - 900);
+        assert_eq!(super::reminder_recurrence_anchor(due_at, 0), due_at);
+        assert_eq!(super::reminder_recurrence_anchor(due_at, 20_000), due_at - 10_080 * 60);
     }
 
     #[test]
