@@ -275,12 +275,11 @@ fn update_task_details(
         return Err("Unsupported task status".to_string());
     }
     let now = now_unix();
-    let completed_at = if status == "completed" { Some(now) } else { None };
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     let changed = tx.execute(
-        "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, category_id = ?5, due_at = ?6, completed_at = ?7, updated_at = ?8 WHERE id = ?9 AND deleted_at IS NULL",
-        params![title, description, status, priority.clamp(1, 4), category_id, due_at, completed_at, now, id],
+        "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, category_id = ?5, due_at = ?6, completed_at = CASE WHEN ?3 = 'completed' THEN COALESCE(completed_at, ?7) ELSE NULL END, updated_at = ?7 WHERE id = ?8 AND deleted_at IS NULL",
+        params![title, description, status, priority.clamp(1, 4), category_id, due_at, now, id],
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Task not found".to_string()); }
     if let Some(due) = due_at {
