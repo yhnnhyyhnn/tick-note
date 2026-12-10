@@ -268,6 +268,7 @@ fn get_dashboard_stats(db: State<'_, storage::DbState>) -> Result<DashboardStats
 #[derive(Serialize, Clone)]
 struct ReminderNotice {
     reminder_id: String,
+    execution_id: String,
     task_id: String,
     title: String,
     scheduled_at: i64,
@@ -340,16 +341,17 @@ fn start_reminder_scheduler(app: AppHandle) {
             if let Ok(tx) = connection.transaction() {
                 for (reminder_id, task_id, title, scheduled_at) in items {
                     let occurrence_key = scheduled_at.to_string();
+                    let execution_id = uuid::Uuid::new_v4().to_string();
                     let inserted = tx.execute(
                         "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
-                        params![uuid::Uuid::new_v4().to_string(), reminder_id, occurrence_key, scheduled_at, now],
+                        params![execution_id, reminder_id, occurrence_key, scheduled_at, now],
                     ).unwrap_or(0);
                     if inserted > 0 {
                         let _ = tx.execute(
                             "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
                             params![now, reminder_id],
                         );
-                        notices.push(ReminderNotice { reminder_id, task_id, title, scheduled_at });
+                        notices.push(ReminderNotice { reminder_id, execution_id, task_id, title, scheduled_at });
                     }
                 }
                 let _ = tx.commit();
@@ -361,10 +363,19 @@ fn start_reminder_scheduler(app: AppHandle) {
 
         for notice in due_notices {
             use tauri_plugin_notification::NotificationExt;
-            let _ = app.notification().builder()
+            let delivered = app.notification().builder()
                 .title("Tick Note · 任务提醒")
                 .body(notice.title.clone())
-                .show();
+                .show()
+                .is_ok();
+            let state = app.state::<storage::DbState>();
+            if let Ok(connection) = state.0.lock() {
+                let status = if delivered { "delivered" } else { "failed" };
+                let _ = connection.execute(
+                    "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
+                    params![status, if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) }, notice.execution_id],
+                );
+            }
             let _ = app.emit("reminder-fired", notice.clone());
             show_reminder_popup(&app, &notice);
         }
