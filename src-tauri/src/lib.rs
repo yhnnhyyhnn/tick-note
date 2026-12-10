@@ -982,7 +982,7 @@ mod reminder_tests {
     }
 
     #[test]
-    fn local_time_resolution_handles_dst_gaps_without_panicking() {
+    fn local_time_resolution_accepts_valid_local_times() {
         let valid = NaiveDate::from_ymd_opt(2025, 1, 15)
             .unwrap()
             .and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap());
