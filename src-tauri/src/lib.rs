@@ -997,6 +997,29 @@ fn backup_database(db: State<'_, storage::DbState>, destination: String) -> Resu
     Ok(())
 }
 
+fn restore_database_connection(
+    source: &rusqlite::Connection,
+    destination: &mut rusqlite::Connection,
+) -> Result<(), String> {
+    let integrity: String = source.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if integrity != "ok" {
+        return Err(format!("Backup integrity check failed: {integrity}"));
+    }
+    let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version != 1 {
+        return Err(format!("Unsupported backup schema version: {version}"));
+    }
+    {
+        let backup = rusqlite::backup::Backup::new(source, destination)
+            .map_err(|e| e.to_string())?;
+        backup.run_to_completion(5, std::time::Duration::from_millis(250), None)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<(), String> {
     let note_windows: Vec<_> = app.webview_windows().into_values()
@@ -1010,16 +1033,8 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
     if !path.is_file() { return Err("Backup file does not exist".to_string()); }
     if path == db.1 { return Err("Cannot restore from the active database file".to_string()); }
     let source = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
-    let integrity: String = source.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(|e| e.to_string())?;
-    if integrity != "ok" { return Err(format!("Backup integrity check failed: {integrity}")); }
-    let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0)).map_err(|e| e.to_string())?;
-    if version != 1 { return Err(format!("Unsupported backup schema version: {version}")); }
-
     let mut destination = db.0.lock().map_err(|e| e.to_string())?;
-    {
-        let backup = rusqlite::backup::Backup::new(&source, &mut *destination).map_err(|e| e.to_string())?;
-        backup.run_to_completion(5, std::time::Duration::from_millis(250), None).map_err(|e| e.to_string())?;
-    }
+    restore_database_connection(&source, &mut destination)?;
     drop(destination);
 
     // Existing hidden note webviews still hold their pre-restore content in memory.
@@ -1404,3 +1419,60 @@ mod reminder_tests {
         assert!(next_recurrence_after(now, "hourly", now).is_none());
     }
 }
+
+#[cfg(test)]
+mod backup_restore_tests {
+    use super::restore_database_connection;
+    use crate::storage;
+    use std::path::Path;
+
+    #[test]
+    fn backup_restore_replaces_destination_data() {
+        let source = storage::open(Path::new(":memory:")).expect("source schema should initialize");
+        let mut destination = storage::open(Path::new(":memory:")).expect("destination schema should initialize");
+        source.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('restored-note', 'From backup', 1, 1)",
+            [],
+        ).expect("source row should be inserted");
+        destination.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('old-note', 'Old data', 1, 1)",
+            [],
+        ).expect("destination row should be inserted");
+
+        restore_database_connection(&source, &mut destination)
+            .expect("valid backup should restore successfully");
+
+        let restored_title: String = destination.query_row(
+            "SELECT title FROM notes WHERE id = 'restored-note'",
+            [], |row| row.get(0),
+        ).expect("restored row should exist");
+        let old_rows: i64 = destination.query_row(
+            "SELECT COUNT(*) FROM notes WHERE id = 'old-note'",
+            [], |row| row.get(0),
+        ).expect("old row count should be readable");
+        assert_eq!(restored_title, "From backup");
+        assert_eq!(old_rows, 0, "restore must replace pre-existing destination data");
+    }
+
+    #[test]
+    fn backup_restore_rejects_unsupported_schema_version_without_mutating_destination() {
+        let source = storage::open(Path::new(":memory:")).expect("source schema should initialize");
+        let mut destination = storage::open(Path::new(":memory:")).expect("destination schema should initialize");
+        destination.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('keep-note', 'Keep me', 1, 1)",
+            [],
+        ).expect("destination row should be inserted");
+        source.pragma_update(None, "user_version", 99_i64)
+            .expect("source schema version should be updated");
+
+        let error = restore_database_connection(&source, &mut destination)
+            .expect_err("unsupported schema version must be rejected");
+        let remaining: i64 = destination.query_row(
+            "SELECT COUNT(*) FROM notes WHERE id = 'keep-note'",
+            [], |row| row.get(0),
+        ).expect("destination row count should be readable");
+        assert!(error.contains("Unsupported backup schema version"));
+        assert_eq!(remaining, 1, "failed validation must leave destination untouched");
+    }
+}
+
