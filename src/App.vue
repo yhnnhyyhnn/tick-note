@@ -25,7 +25,46 @@ const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_thi
 let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
 const selectedTaskId = ref("");
+const taskView = ref<"list" | "board">("list");
+const calendarDate = ref(new Date());
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
+const completionRate = computed(() => tasks.value.length ? Math.round(completed.value / tasks.value.length * 100) : 0);
+const overdueTasks = computed(() => tasks.value.filter((task) => (task.status === "todo" || task.status === "in_progress") && task.due_at !== null && task.due_at < Date.now() / 1000));
+const averageCompletionHours = computed(() => {
+  const done = tasks.value.filter((task) => task.status === "completed" && task.completed_at !== null);
+  if (!done.length) return 0;
+  return Math.round(done.reduce((sum, task) => sum + Math.max(0, (task.completed_at! - task.created_at) / 3600), 0) / done.length);
+});
+const calendarTitle = computed(() => new Intl.DateTimeFormat("zh-CN", {year:"numeric",month:"long"}).format(calendarDate.value));
+const weekLabels = ["一","二","三","四","五","六","日"];
+const calendarDays = computed(() => {
+  const first = new Date(calendarDate.value.getFullYear(), calendarDate.value.getMonth(), 1);
+  const start = new Date(first);
+  start.setDate(1 - ((first.getDay() + 6) % 7));
+  return Array.from({length:42}, (_, index) => {
+    const date = new Date(start);
+    date.setDate(start.getDate() + index);
+    const key = date.toDateString();
+    return {
+      date, key, inMonth: date.getMonth() === first.getMonth(),
+      tasks: tasks.value.filter((task) => task.due_at !== null && new Date(task.due_at * 1000).toDateString() === key)
+    };
+  });
+});
+const weeklyTrend = computed(() => Array.from({length:7}, (_, index) => {
+  const date = new Date();
+  date.setHours(0,0,0,0);
+  date.setDate(date.getDate() - 6 + index);
+  const start = Math.floor(date.getTime()/1000);
+  const end = start + 86400;
+  return {label: new Intl.DateTimeFormat("zh-CN",{weekday:"short"}).format(date), count: tasks.value.filter((task) => task.completed_at !== null && task.completed_at >= start && task.completed_at < end).length};
+}));
+const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item) => item.count)));
+const boardColumns = computed(() => [
+  {id:"todo",title:"待办",items:tasks.value.filter((task)=>task.status==="todo")},
+  {id:"in_progress",title:"进行中",items:tasks.value.filter((task)=>task.status==="in_progress")},
+  {id:"completed",title:"已完成",items:tasks.value.filter((task)=>task.status==="completed")}
+]);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
 const filteredNotes = computed(() => notes.value.filter((note) => (note.title + " " + note.content).toLowerCase().includes(noteSearch.value.toLowerCase())));
@@ -98,6 +137,14 @@ async function toggleTask(id: string) {
 function formatDue(timestamp: number | null) {
   if (!timestamp) return "未设置截止时间";
   return new Date(timestamp * 1000).toLocaleString();
+}
+function changeMonth(delta: number) {
+  calendarDate.value = new Date(calendarDate.value.getFullYear(), calendarDate.value.getMonth() + delta, 1);
+}
+function selectCalendarTask(id: string) {
+  selectedTaskId.value = id;
+  activeNav.value = "tasks";
+  taskView.value = "list";
 }
 async function persistNote() {
   try {
@@ -209,12 +256,23 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <article v-else class="panel placeholder-panel"><div class="placeholder-icon">▤</div><h2>{{ noteSearch ? "没有找到匹配的便签" : "还没有便签" }}</h2><p>{{ noteSearch ? "尝试更换搜索关键词。" : "创建第一张桌面便签，随时记录灵感和任务。" }}</p><button class="primary-button" @click="createNote">创建第一张便签</button></article>
         </template>
         <template v-else-if="activeNav==='tasks'">
-          <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div></div>
+          <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
           <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><button class="primary-button" type="submit">添加任务</button></form>
-          <article class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
+          <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
             <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
           </article>
+          <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
+        </template>
+        <template v-else-if="activeNav==='calendar'">
+          <div class="page-heading"><div><div class="date-label">DEADLINE CALENDAR</div><h1>日历视图</h1><p>按截止日期查看任务安排。</p></div><div class="calendar-month-nav"><button @click="changeMonth(-1)">‹</button><strong>{{calendarTitle}}</strong><button @click="changeMonth(1)">›</button><button class="today-button" @click="calendarDate=new Date()">今天</button></div></div>
+          <div class="calendar-grid"><div v-for="day in weekLabels" :key="day" class="calendar-weekday">{{day}}</div><section v-for="day in calendarDays" :key="day.key" class="calendar-day" :class="{muted:!day.inMonth,today:day.key===new Date().toDateString()}"><span class="calendar-day-number">{{day.date.getDate()}}</span><button v-for="task in day.tasks.slice(0,3)" :key="task.id" class="calendar-task" @click="selectCalendarTask(task.id)">{{task.title}}</button><small v-if="day.tasks.length>3">还有 {{day.tasks.length-3}} 项</small></section></div>
+        </template>
+        <template v-else-if="activeNav==='analytics'">
+          <div class="page-heading"><div><div class="date-label">PERSONAL PRODUCTIVITY</div><h1>统计分析</h1><p>通过任务完成情况了解自己的节奏。</p></div></div>
+          <div class="analytics-cards"><article class="stat-card"><span>任务总数</span><strong>{{tasks.length}}</strong><small>当前未归档任务</small></article><article class="stat-card"><span>完成率</span><strong>{{completionRate}}%</strong><small>{{completed}} 项已完成</small></article><article class="stat-card"><span>当前逾期</span><strong>{{overdueTasks.length}}</strong><small>需要关注的任务</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>从创建到完成</small></article></div>
+          <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天完成趋势</h2><p>按任务完成时间统计</p></div></div><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.count}}</strong><i :style="{height:Math.max(5,point.count/maxWeeklyCount*100)+'%'}"></i><small>{{point.label}}</small></div></div></article>
+          <article class="panel analytics-summary"><h2>任务状态分布</h2><div v-for="column in boardColumns" :key="column.id" class="distribution-row"><span>{{column.title}}</span><div><i :style="{width:(tasks.length?column.items.length/tasks.length*100:0)+'%'}"></i></div><strong>{{column.items.length}}</strong></div></article>
         </template>
         <template v-else>
           <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>{{activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析'}}</h1><p>此页面正在按产品规格逐步实现。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
