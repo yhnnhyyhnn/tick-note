@@ -931,7 +931,7 @@ pub fn run() {
 #[cfg(test)]
 mod reminder_tests {
     use super::{next_recurrence_after, resolve_local_datetime};
-    use chrono::{NaiveDate, NaiveTime, TimeZone};
+    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
 
     #[test]
     fn daily_recurrence_moves_to_a_future_local_time() {
