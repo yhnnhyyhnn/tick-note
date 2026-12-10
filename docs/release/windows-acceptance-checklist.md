@@ -1,5 +1,16 @@
 # Windows Release Acceptance Checklist
 
+## Latest CI installer artifact (2026-12-10)
+
+- Workflow run: [48485341470](https://github.com/yhnnhyyhnn/tick-note/actions/runs/48485341470)
+- Artifact: `tick-note-windows-installers` (available until 2026-12-24)
+- NSIS: `Tick Note_0.1.0_x64-setup.exe`
+  - SHA-256: `ab9090f8761450ff7f2905a3d055d1586e96ee513e335172be7db2286da95984`
+- MSI: `Tick Note_0.1.0_x64_en-US.msi`
+  - SHA-256: `9ec0f7c0e97846edfcf0edeb52812b81bbd5a5ccdb631e1507ce3d55bc1d420`
+
+These packages were produced by the Windows CI bundler and their file formats were inspected. They have not yet passed interactive install, upgrade, uninstall, or runtime acceptance.
+
 Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. Record the exact artifact name, commit SHA, Windows edition/build, display scaling, monitor layout, and timezone for each test run.
 
 ## Test environment
@@ -39,6 +50,10 @@ Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. R
 
 ## Tasks and reminders
 
+- [ ] Create, edit, and save a task title, description, status, priority, category, and due date; restart and verify persistence.
+- [ ] Search tasks by title and description; combine search with each status filter in list and board views.
+- [ ] Move a task to the recycle bin, verify its reminders stop, restore it, and verify it returns to the active list.
+- [ ] Permanently delete a task from the recycle bin and verify it cannot be restored.
 - [ ] Create a task with a one-time reminder and verify delivery.
 - [ ] Create daily, weekly, and monthly reminders and verify the next occurrence.
 - [ ] Test a monthly reminder anchored on the 29th, 30th, and 31st.

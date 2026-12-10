@@ -363,6 +363,67 @@ fn update_task_status(
     tx.commit().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn soft_delete_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let now = now_unix();
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
+        "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Task not found or already deleted".to_string()); }
+    tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'deleted', ?3, '{}')",
+        params![uuid::Uuid::new_v4().to_string(), id, now],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_deleted_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(TaskRecord {
+        id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
+        status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
+        due_at: row.get(6)?, completed_at: row.get(7)?, created_at: row.get(8)?, updated_at: row.get(9)?,
+    })).map_err(|e| e.to_string())?;
+    let mut tasks = Vec::new();
+    for row in rows { tasks.push(row.map_err(|e| e.to_string())?); }
+    Ok(tasks)
+}
+
+#[tauri::command]
+fn restore_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let now = now_unix();
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
+        "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Deleted task not found".to_string()); }
+    tx.execute(
+        "UPDATE reminders SET is_enabled = 1, updated_at = ?1 WHERE task_id = ?2 AND next_fire_at IS NOT NULL AND next_fire_at > ?1 AND (SELECT status FROM tasks WHERE id = ?2) IN ('todo', 'in_progress')",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn permanently_delete_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute("DELETE FROM tasks WHERE id = ?1 AND deleted_at IS NOT NULL", params![id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Deleted task not found".to_string()); }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct CategoryRecord {
     id: String,
@@ -928,6 +989,10 @@ pub fn run() {
             list_tasks,
             update_task_status,
             update_task_details,
+            soft_delete_task,
+            list_deleted_tasks,
+            restore_task,
+            permanently_delete_task,
             open_task_from_reminder,
             close_current_window,
             get_dashboard_stats,

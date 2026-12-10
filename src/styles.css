@@ -85,3 +85,7 @@
 @media (max-width: 720px) {
   .task-edit-fields { grid-template-columns: minmax(0, 1fr); }
 }
+
+.task-trash-button { color: #b45b5b; }
+.trash-task-row { opacity: .92; }
+.trash-task-row .task-text { text-decoration: line-through; color: #858b96; }
