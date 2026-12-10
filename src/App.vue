@@ -1,0 +1,105 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+const params = new URLSearchParams(window.location.search);
+const isNoteWindow = params.get("surface") === "note";
+const noteId = params.get("id") ?? "local-preview";
+const title = ref("今天要完成的事情");
+const body = ref("把重要的事情写下来，让思路保持清晰。\n\n• 完成产品方案\n• 验证桌面窗口\n• 整理开发任务");
+const saved = ref(true);
+const pinned = ref(true);
+const compact = ref(false);
+const activeNav = ref("overview");
+const tasks = ref([
+  { id: 1, text: "完成 Tick Note 产品方案", done: true, due: "今天 14:00" },
+  { id: 2, text: "验证桌面悬浮便签窗口", done: false, due: "今天 16:30" },
+  { id: 3, text: "梳理提醒调度边界", done: false, due: "明天 10:00" }
+]);
+const completed = computed(() => tasks.value.filter((task) => task.done).length);
+
+async function createNote() {
+  try { await invoke("create_note_window", { noteId: crypto.randomUUID() }); }
+  catch (error) { console.error(error); window.alert("请在 Tauri 桌面模式中运行以创建原生便签窗口。"); }
+}
+async function togglePin() {
+  pinned.value = !pinned.value;
+  try { await invoke("set_current_window_pin", { pinned: pinned.value }); }
+  catch (error) { console.warn("Pin preview only", error); }
+}
+async function hideCurrent() {
+  try { await getCurrentWindow().hide(); } catch { window.close(); }
+}
+function toggleTask(id: number) {
+  const task = tasks.value.find((item) => item.id === id);
+  if (task) task.done = !task.done;
+}
+function markEditing() {
+  saved.value = false;
+  window.setTimeout(() => (saved.value = true), 450);
+}
+onMounted(() => { document.body.dataset.surface = isNoteWindow ? "note" : "manager"; });
+</script>
+
+<template>
+  <main v-if="isNoteWindow" class="note-shell" :class="{ compact }">
+    <header class="note-toolbar" data-tauri-drag-region>
+      <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="toolbar-spacer"></div>
+      <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
+      <button class="icon-button" title="迷你模式" @click="compact = !compact">↕</button>
+      <button class="icon-button" title="隐藏便签" @click="hideCurrent">×</button>
+    </header>
+    <section class="note-content">
+      <input v-model="title" class="note-title" aria-label="便签标题" @input="markEditing"/>
+      <textarea v-if="!compact" v-model="body" class="note-editor" aria-label="便签内容" @input="markEditing"></textarea>
+      <div v-if="!compact" class="note-footer"><span class="save-state"><i :class="{ saved }"></i>{{ saved ? "已保存" : "正在保存…" }}</span><span class="note-id">{{ noteId.slice(0,8) }}</span></div>
+    </section>
+  </main>
+
+  <main v-else class="manager-shell">
+    <aside class="sidebar">
+      <div class="brand-lockup"><div class="brand-mark"><span></span></div><div><strong>Tick Note</strong><small>轻量事务管理</small></div></div>
+      <button class="create-button" @click="createNote"><span>＋</span> 新建桌面便签</button>
+      <div class="nav-label">工作空间</div>
+      <nav class="main-nav">
+        <button :class="{active:activeNav==='overview'}" @click="activeNav='overview'"><span>▦</span> 总览</button>
+        <button :class="{active:activeNav==='notes'}" @click="activeNav='notes'"><span>▤</span> 我的便签</button>
+        <button :class="{active:activeNav==='tasks'}" @click="activeNav='tasks'"><span>☷</span> 任务中心</button>
+        <button :class="{active:activeNav==='calendar'}" @click="activeNav='calendar'"><span>▦</span> 日历视图</button>
+        <button :class="{active:activeNav==='analytics'}" @click="activeNav='analytics'"><span>⌁</span> 统计分析</button>
+      </nav>
+      <div class="nav-label category-label">分类</div>
+      <div class="category-item"><i class="dot blue"></i> 工作项目</div>
+      <div class="category-item"><i class="dot green"></i> 个人生活</div>
+      <div class="category-item"><i class="dot purple"></i> 学习计划</div>
+      <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button">⚙</button></div>
+    </aside>
+    <section class="workspace">
+      <header class="topbar"><div class="breadcrumb">工作空间 <span>/</span> {{ activeNav==='overview'?'总览':activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析' }}</div><div class="top-actions"><button class="search-button">⌕ <span>搜索便签和任务</span><kbd>Ctrl K</kbd></button><button class="icon-button">◐</button><button class="icon-button">⋯</button></div></header>
+      <div class="page-content">
+        <template v-if="activeNav==='overview'">
+          <div class="page-heading"><div><div class="date-label">PERSONAL WORKSPACE</div><h1>早上好，今天也加油。</h1><p>把注意力留给真正重要的事情。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
+          <div class="stats-grid">
+            <article class="stat-card"><div class="stat-top"><span>待完成任务</span><i class="stat-icon blue-bg">☷</i></div><strong>12</strong><small>还有事项等待处理</small></article>
+            <article class="stat-card"><div class="stat-top"><span>即将到期</span><i class="stat-icon amber-bg">◷</i></div><strong>03</strong><small>未来 24 小时内</small></article>
+            <article class="stat-card"><div class="stat-top"><span>已逾期</span><i class="stat-icon rose-bg">!</i></div><strong>02</strong><small>建议优先检查</small></article>
+            <article class="stat-card"><div class="stat-top"><span>本周已完成</span><i class="stat-icon green-bg">✓</i></div><strong>18</strong><small>持续保持好节奏</small></article>
+          </div>
+          <div class="content-grid">
+            <article class="panel task-panel"><div class="panel-heading"><div><h2>今日任务</h2><p>今天值得优先处理的事项</p></div><button class="text-button" @click="activeNav='tasks'">查看全部 →</button></div>
+              <div class="task-progress"><div><strong>{{completed}} / {{tasks.length}}</strong><span>已完成</span></div><div class="progress-track"><i :style="{width:(completed/tasks.length*100)+'%'}"></i></div></div>
+              <label v-for="task in tasks" :key="task.id" class="task-row"><input type="checkbox" :checked="task.done" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.done}">{{task.text}}</span><time>{{task.due}}</time></label>
+            </article>
+            <article class="panel trend-panel"><div class="panel-heading"><div><h2>本周完成趋势</h2><p>任务完成数量</p></div><button class="select-pill">本周⌄</button></div><div class="chart-placeholder"><div v-for="(height,index) in [32,54,42,72,48,88,62]" :key="index" class="bar-column"><i :style="{height:height+'%'}"></i><small>{{['一','二','三','四','五','六','日'][index]}}</small></div></div></article>
+          </div>
+          <article class="panel quick-panel"><div class="panel-heading"><div><h2>最近便签</h2><p>继续上次的记录</p></div><button class="text-button" @click="activeNav='notes'">全部便签 →</button></div><div class="note-cards"><div class="mini-note cream"><span>工作计划</span><strong>本周重点工作与里程碑整理</strong><small>今天 09:20 更新</small></div><div class="mini-note mint"><span>灵感记录</span><strong>把桌面体验做得更轻、更自然</strong><small>昨天 18:42 更新</small></div><div class="mini-note lilac"><span>学习清单</span><strong>Rust 所有权与异步任务</strong><small>昨天 15:10 更新</small></div></div></article>
+        </template>
+        <template v-else>
+          <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>{{activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析'}}</h1><p>此页面正在按产品规格逐步实现。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
+          <article class="panel placeholder-panel"><div class="placeholder-icon">✦</div><h2>正在搭建 {{activeNav==='notes'?'便签管理':activeNav==='tasks'?'任务管理':activeNav==='calendar'?'日历':'统计分析'}} 模块</h2><p>当前为工程原型页面，后续里程碑会接入 SQLite 真实数据和完整交互。</p></article>
+        </template>
+      </div>
+    </section>
+  </main>
+</template>
