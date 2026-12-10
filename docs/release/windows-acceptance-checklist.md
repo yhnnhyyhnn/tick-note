@@ -39,6 +39,9 @@ Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. R
 
 ## Tasks and reminders
 
+- [ ] Open reminder management; verify task title, next trigger, recurrence, lead time, and enabled state.
+- [ ] Pause a reminder and verify it no longer fires; resume it and verify the next future occurrence fires.
+- [ ] Delete a reminder and verify it no longer appears or fires.
 - [ ] Create a task with a one-time reminder and verify delivery.
 - [ ] Create daily, weekly, and monthly reminders and verify the next occurrence.
 - [ ] Test a monthly reminder anchored on the 29th, 30th, and 31st.
