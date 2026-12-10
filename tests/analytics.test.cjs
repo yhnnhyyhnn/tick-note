@@ -4,7 +4,7 @@ const {
   getAnalyticsBounds,
   getAnalyticsMetrics,
   selectAnalyticsTasks,
-} = require("../.test-build/analytics.js");
+} = require("../.test-build/analytics.cjs");
 
 function inZone(zone, run) {
   const previous = process.env.TZ;
