@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 
 const params = new URLSearchParams(window.location.search);
 const isNoteWindow = params.get("surface") === "note";
@@ -41,7 +40,7 @@ async function togglePin() {
   catch (error) { console.warn("Pin preview only", error); }
 }
 async function hideCurrent() {
-  try { await getCurrentWindow().hide(); } catch { window.close(); }
+  try { await invoke("hide_current_window"); } catch { window.close(); }
 }
 async function loadTasks() {
   try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
