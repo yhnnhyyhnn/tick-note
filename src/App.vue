@@ -50,6 +50,56 @@ let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
 let unlistenNavigateSettings: (() => void) | undefined;
 const selectedTaskId = ref("");
+const editingTaskId = ref("");
+const editTaskTitle = ref("");
+const editTaskDescription = ref("");
+const editTaskStatus = ref("todo");
+const editTaskPriority = ref(2);
+const editTaskCategory = ref("");
+const editTaskDue = ref("");
+const taskEditError = ref("");
+function toLocalDateTimeInput(timestamp: number | null) {
+  if (timestamp === null) return "";
+  const date = new Date(timestamp * 1000);
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  return local.toISOString().slice(0, 16);
+}
+function editTask(task: TaskItem) {
+  editingTaskId.value = task.id;
+  editTaskTitle.value = task.title;
+  editTaskDescription.value = task.description;
+  editTaskStatus.value = task.status;
+  editTaskPriority.value = task.priority;
+  editTaskCategory.value = task.category_id ?? "";
+  editTaskDue.value = toLocalDateTimeInput(task.due_at);
+  taskEditError.value = "";
+}
+function cancelTaskEdit() {
+  editingTaskId.value = "";
+  taskEditError.value = "";
+}
+async function saveTaskEdit() {
+  const cleanTitle = editTaskTitle.value.trim();
+  if (!editingTaskId.value || !cleanTitle) {
+    taskEditError.value = "任务标题不能为空。";
+    return;
+  }
+  try {
+    const dueAt = editTaskDue.value ? Math.floor(new Date(editTaskDue.value).getTime() / 1000) : null;
+    await invoke("update_task_details", {
+      id: editingTaskId.value, title: cleanTitle, description: editTaskDescription.value,
+      status: editTaskStatus.value, priority: editTaskPriority.value,
+      categoryId: editTaskCategory.value || null, dueAt
+    });
+    editingTaskId.value = "";
+    taskEditError.value = "";
+    await loadTasks();
+    await loadDashboardStats();
+  } catch (error) {
+    taskEditError.value = "保存失败：" + String(error);
+  }
+}
+
 const taskView = ref<"list" | "board">("list");
 const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
@@ -380,7 +430,20 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
           <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskRecurrence" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天重复</option><option value="weekly">每周重复</option><option value="monthly">每月重复</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
           <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
-            <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
+            <div v-if="tasks.length"><div v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button></div></div>
+            <form v-if="editingTaskId" class="task-edit-panel" @submit.prevent="saveTaskEdit">
+              <div class="panel-heading"><div><h2>编辑任务</h2><p>修改后会同步更新本地任务记录和关联提醒。</p></div><button type="button" class="text-button" @click="cancelTaskEdit">取消</button></div>
+              <input v-model="editTaskTitle" maxlength="240" required placeholder="任务标题"/>
+              <textarea v-model="editTaskDescription" rows="3" placeholder="任务描述（可选）"></textarea>
+              <div class="task-edit-fields">
+                <select v-model="editTaskStatus"><option value="todo">待办</option><option value="in_progress">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option></select>
+                <select v-model.number="editTaskPriority"><option :value="1">P1 · 最高</option><option :value="2">P2 · 高</option><option :value="3">P3 · 普通</option><option :value="4">P4 · 低</option></select>
+                <select v-model="editTaskCategory"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select>
+                <input v-model="editTaskDue" type="datetime-local" aria-label="截止时间"/>
+              </div>
+              <p v-if="taskEditError" class="task-edit-error">{{taskEditError}}</p>
+              <div class="task-edit-actions"><button type="button" class="secondary-button" @click="cancelTaskEdit">取消</button><button type="submit" class="primary-button">保存修改</button></div>
+            </form>
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
           </article>
           <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
