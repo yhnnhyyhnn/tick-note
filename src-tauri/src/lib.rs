@@ -495,12 +495,14 @@ fn show_management_center(app: AppHandle) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir().expect("Unable to resolve app data directory");
             std::fs::create_dir_all(&app_data_dir).expect("Unable to create app data directory");
-            let connection = storage::open(&app_data_dir.join("tick-note.sqlite"))
+            let db_path = app_data_dir.join("tick-note.sqlite");
+            let connection = storage::open(&db_path)
                 .expect("Unable to initialize Tick Note database");
-            app.manage(storage::DbState(std::sync::Mutex::new(connection)));
+            app.manage(storage::DbState(std::sync::Mutex::new(connection), db_path));
 
             use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
             let manager_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
