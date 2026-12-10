@@ -121,6 +121,11 @@
 .reminder-manage-main small { color: #858b96; font-size: 12px; }
 .reminder-state { border-radius: 999px; padding: 4px 9px; background: #f1f2f4; color: #747b87; font-size: 11px; white-space: nowrap; }
 .reminder-state.enabled { background: #e8f5ed; color: #34754d; }
+.reminder-edit-form { flex-basis: 100%; display: grid; grid-template-columns: repeat(3, minmax(130px, 1fr)); gap: 10px; padding: 12px; border-radius: 10px; background: var(--surface-muted, #f7f8fa); }
+.reminder-edit-form label { display: grid; gap: 6px; color: #747b87; font-size: 11px; }
+.reminder-edit-form input, .reminder-edit-form select { width: 100%; min-width: 0; padding: 8px 9px; border: 1px solid var(--line, #e7e9ee); border-radius: 7px; background: var(--surface, #fff); color: var(--text, #303744); font: inherit; font-size: 12px; }
+.reminder-edit-actions { display: flex; align-items: end; gap: 8px; }
+@media (max-width: 680px) { .reminder-edit-form { grid-template-columns: 1fr; } }
 @media (max-width: 680px) {
   .task-filter-toolbar { flex-wrap: wrap; }
   .task-filter-toolbar input { flex-basis: 100%; }

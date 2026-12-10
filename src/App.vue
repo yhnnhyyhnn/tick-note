@@ -121,8 +121,12 @@ const filteredTasks = computed(() => tasks.value.filter((task) => {
   const matchesStatus = taskStatusFilter.value === "all" || task.status === taskStatusFilter.value;
   return matchesText && matchesStatus;
 }));
-type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean};
+type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;trigger_at:number;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean};
 const reminders = ref<ReminderItem[]>([]);
+const editingReminderId = ref("");
+const editReminderDue = ref("");
+const editReminderLead = ref(0);
+const editReminderRecurrence = ref("none");
 const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
 const backupStatus = ref("");
@@ -346,6 +350,28 @@ async function setReminderEnabled(id: string, enabled: boolean) {
     await invoke("set_reminder_enabled", { id, enabled });
     await loadReminders();
   } catch (error) { backupStatus.value = "提醒状态更新失败：" + String(error); }
+}
+function editReminder(item: ReminderItem) {
+  editingReminderId.value = item.id;
+  editReminderDue.value = toLocalDateTimeInput(item.trigger_at);
+  editReminderLead.value = item.lead_minutes ?? 0;
+  editReminderRecurrence.value = item.recurrence_rule ?? "none";
+  backupStatus.value = "";
+}
+function cancelReminderEdit() { editingReminderId.value = ""; }
+async function saveReminderEdit(id: string) {
+  if (!editReminderDue.value) { backupStatus.value = "请设置提醒时间。"; return; }
+  const dueAt = Math.floor(new Date(editReminderDue.value).getTime() / 1000);
+  if (!Number.isFinite(dueAt)) { backupStatus.value = "提醒时间格式无效。"; return; }
+  try {
+    await invoke("update_reminder_schedule", {
+      id, dueAt, leadMinutes: editReminderLead.value,
+      recurrenceRule: editReminderRecurrence.value === "none" ? null : editReminderRecurrence.value
+    });
+    editingReminderId.value = "";
+    backupStatus.value = "提醒时间和重复规则已更新。";
+    await Promise.all([loadReminders(), loadTasks(), loadDashboardStats()]);
+  } catch (error) { backupStatus.value = "提醒更新失败：" + String(error); }
 }
 async function removeReminder(id: string) {
   if (!window.confirm("删除此提醒后，将不再触发该提醒。确定继续吗？")) return;
@@ -746,8 +772,15 @@ onBeforeUnmount(() => {
                   <small v-if="item.lead_minutes">提前 {{item.lead_minutes}} 分钟提醒</small>
                 </div>
                 <span class="reminder-state" :class="{enabled:item.is_enabled}">{{item.is_enabled?'启用中':'已暂停'}}</span>
+                <button class="text-button" @click="editReminder(item)">编辑</button>
                 <button class="text-button" @click="setReminderEnabled(item.id,!item.is_enabled)">{{item.is_enabled?'暂停':'恢复'}}</button>
                 <button class="text-button task-trash-button" @click="removeReminder(item.id)">删除</button>
+                <div v-if="editingReminderId===item.id" class="reminder-edit-form">
+                  <label>截止时间<input v-model="editReminderDue" type="datetime-local"/></label>
+                  <label>提前提醒<select v-model.number="editReminderLead"><option :value="0">到期时</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select></label>
+                  <label>重复规则<select v-model="editReminderRecurrence"><option value="none">不重复</option><option value="daily">每天</option><option value="weekly">每周</option><option value="monthly">每月</option></select></label>
+                  <div class="reminder-edit-actions"><button class="primary-button" @click="saveReminderEdit(item.id)">保存</button><button class="secondary-button" @click="cancelReminderEdit">取消</button></div>
+                </div>
               </div>
             </div>
             <div v-else class="empty-tasks">目前没有提醒。创建带截止时间的任务即可添加提醒。</div>
