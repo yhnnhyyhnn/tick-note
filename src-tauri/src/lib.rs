@@ -277,6 +277,29 @@ pub fn run() {
                 .expect("Unable to initialize Tick Note database");
             app.manage(storage::DbState(std::sync::Mutex::new(connection)));
 
+            use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+            let manager_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
+            let new_note_shortcut = Shortcut::new(
+                Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
+                Code::KeyN,
+            );
+            app.handle().plugin(
+                tauri_plugin_global_shortcut::Builder::new()
+                    .with_handler(move |app, shortcut, event| {
+                        if event.state() == ShortcutState::Pressed {
+                            if shortcut == &new_note_shortcut {
+                                let state = app.state::<storage::DbState>();
+                                let _ = create_note_window(app.clone(), state, None);
+                            } else if shortcut == &manager_shortcut {
+                                let _ = show_management_center(app.clone());
+                            }
+                        }
+                    })
+                    .build(),
+            )?;
+            app.global_shortcut().register(manager_shortcut)?;
+            app.global_shortcut().register(new_note_shortcut)?;
+
             let open_item = MenuItem::with_id(app, "open", "打开管理中心", true, None::<&str>)?;
             let new_item = MenuItem::with_id(app, "new-note", "新建便签", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 Tick Note", true, None::<&str>)?;
