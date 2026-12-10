@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 
 const params = new URLSearchParams(window.location.search);
 const isNoteWindow = params.get("surface") === "note";
+const isReminderWindow = params.get("surface") === "reminder";
+const reminderTaskId = params.get("id") ?? "";
 const noteId = params.get("id") ?? "local-preview";
 const title = ref("今天要完成的事情");
 const body = ref("把重要的事情写下来，让思路保持清晰。\n\n• 完成产品方案\n• 验证桌面窗口\n• 整理开发任务");
@@ -18,6 +20,7 @@ const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
 const reminderNotice = ref("");
+const reminderTaskTitle = ref("正在加载任务…");
 const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
 let unlistenReminder: (() => void) | undefined;
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
@@ -39,6 +42,17 @@ async function createNote() {
 async function openNoteWindow(id: string) {
   try { await invoke("create_note_window", { noteId: id }); }
   catch (error) { console.error("Unable to open note window", error); }
+}
+async function closeReminder() {
+  try { await invoke("close_current_window"); } catch (error) { console.error(error); }
+}
+async function openReminderTask() {
+  try { await invoke("open_task_from_reminder", { taskId: reminderTaskId }); await closeReminder(); }
+  catch (error) { console.error("Unable to open reminded task", error); }
+}
+async function completeReminderTask() {
+  try { await invoke("update_task_status", { id: reminderTaskId, status: "completed" }); await closeReminder(); }
+  catch (error) { console.error("Unable to complete reminded task", error); }
 }
 async function togglePin() {
   pinned.value = !pinned.value;
@@ -97,8 +111,14 @@ function markEditing() {
   saveTimer = window.setTimeout(() => { void persistNote(); }, 450);
 }
 onMounted(async () => {
-  document.body.dataset.surface = isNoteWindow ? "note" : "manager";
-  if (!isNoteWindow) {
+  document.body.dataset.surface = isNoteWindow ? "note" : isReminderWindow ? "reminder" : "manager";
+  if (isReminderWindow) {
+    try {
+      const task = await invoke<TaskItem>("get_task", { id: reminderTaskId });
+      reminderTaskTitle.value = task.title;
+    } catch (error) { reminderTaskTitle.value = "任务可能已删除或完成"; console.warn(error); }
+  }
+  if (!isNoteWindow && !isReminderWindow) {
     await loadNotes();
     await loadTasks();
     await loadDashboardStats();
@@ -121,7 +141,9 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
 </script>
 
 <template>
-  <main v-if="isNoteWindow" class="note-shell" :class="{ compact }">
+  <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
+
+  <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact }">
     <header class="note-toolbar" data-tauri-drag-region>
       <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="toolbar-spacer"></div>
       <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
