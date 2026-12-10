@@ -498,7 +498,7 @@ fn create_reminder(
 fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id ORDER BY r.next_fire_at"
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(ReminderRecord {
         id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
