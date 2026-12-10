@@ -692,6 +692,7 @@ struct ReminderNotice {
     task_id: String,
     title: String,
     scheduled_at: i64,
+    attempt_count: i64,
 }
 
 #[derive(Serialize)]
@@ -704,6 +705,9 @@ struct ReminderRecord {
     lead_minutes: Option<i64>,
     recurrence_rule: Option<String>,
     is_enabled: bool,
+    last_delivery_status: Option<String>,
+    delivery_attempts: Option<i64>,
+    last_delivery_error: Option<String>,
 }
 
 #[tauri::command]
@@ -742,11 +746,16 @@ fn create_reminder(
 fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled,
+            (SELECT e.delivery_status FROM reminder_executions e WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
+            (SELECT s.attempt_count FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
+            (SELECT s.last_error FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1)
+         FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(ReminderRecord {
         id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
         next_fire_at: row.get(3)?, trigger_at: row.get(4)?, lead_minutes: row.get(5)?, recurrence_rule: row.get(6)?, is_enabled: row.get(7)?,
+        last_delivery_status: row.get(8)?, delivery_attempts: row.get(9)?, last_delivery_error: row.get(10)?,
     })).map_err(|e| e.to_string())?;
     let mut reminders = Vec::new();
     for row in rows { reminders.push(row.map_err(|e| e.to_string())?); }
@@ -873,24 +882,37 @@ fn next_recurrence_after(scheduled_at: i64, rule: &str, now: i64) -> Option<i64>
     None
 }
 
+fn reminder_retry_delay_seconds(attempts_made: i64) -> Option<i64> {
+    match attempts_made {
+        1 => Some(5),
+        2 => Some(30),
+        _ => None,
+    }
+}
+
 fn start_reminder_scheduler(app: AppHandle) {
     std::thread::spawn(move || loop {
         let state = app.state::<storage::DbState>();
         let due_notices = if let Ok(mut connection) = state.0.lock() {
             let now = now_unix();
             let mut notices = Vec::new();
-            let items = match connection.prepare(
-                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0) FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
+            let due_items = match connection.prepare(
+                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)
+                 FROM reminders r JOIN tasks t ON t.id = r.task_id
+                 WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
+                   AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
             ) {
                 Ok(mut statement) => statement.query_map(params![now], |row| Ok((
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, Option<String>>(4)?,
-                    row.get::<_, i64>(5)?, row.get::<_, i64>(6)?,
+                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
                 ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
+
             if let Ok(tx) = connection.transaction() {
-                for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in items {
+                for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
                     let occurrence_key = scheduled_at.to_string();
                     let execution_id = uuid::Uuid::new_v4().to_string();
                     let inserted = tx.execute(
@@ -898,6 +920,10 @@ fn start_reminder_scheduler(app: AppHandle) {
                         params![execution_id, reminder_id, occurrence_key, scheduled_at, now],
                     ).unwrap_or(0);
                     if inserted > 0 {
+                        let _ = tx.execute(
+                            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 0, ?2, ?2)",
+                            params![execution_id, now],
+                        );
                         if let Some(rule) = recurrence_rule.as_deref() {
                             if let Some(next_fire_at) = next_recurrence_after(reminder_recurrence_anchor(trigger_at, lead_minutes), rule, now) {
                                 let _ = tx.execute(
@@ -916,8 +942,45 @@ fn start_reminder_scheduler(app: AppHandle) {
                                 params![now, reminder_id],
                             );
                         }
-                        notices.push(ReminderNotice { reminder_id, execution_id, task_id, title, scheduled_at });
                     }
+                }
+
+                let ready = match tx.prepare(
+                    "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count
+                     FROM reminder_executions e
+                     JOIN reminder_delivery_state s ON s.execution_id = e.id
+                     JOIN reminders r ON r.id = e.reminder_id
+                     JOIN tasks t ON t.id = r.task_id
+                     WHERE e.delivery_status = 'pending' AND s.attempt_count < 3
+                       AND s.next_attempt_at IS NOT NULL AND s.next_attempt_at <= ?1
+                       AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL
+                     ORDER BY s.next_attempt_at LIMIT 100"
+                ) {
+                    Ok(mut statement) => statement.query_map(params![now], |row| Ok((
+                        row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?, row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?, row.get::<_, i64>(5)?,
+                    ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+
+                for (execution_id, reminder_id, task_id, title, scheduled_at, attempts_made) in ready {
+                    let attempt_count = attempts_made + 1;
+                    let next_attempt_at = reminder_retry_delay_seconds(attempt_count)
+                        .map(|delay| now.saturating_add(delay));
+                    let _ = tx.execute(
+                        "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, updated_at = ?3 WHERE execution_id = ?4",
+                        params![attempt_count, next_attempt_at, now, execution_id],
+                    );
+                    if attempt_count >= 3 {
+                        let _ = tx.execute(
+                            "UPDATE reminder_executions SET delivery_status = 'failed' WHERE id = ?1",
+                            params![execution_id],
+                        );
+                    }
+                    notices.push(ReminderNotice {
+                        reminder_id, execution_id, task_id, title, scheduled_at, attempt_count,
+                    });
                 }
                 let _ = tx.commit();
             }
@@ -935,19 +998,25 @@ fn start_reminder_scheduler(app: AppHandle) {
                 .is_ok();
             let state = app.state::<storage::DbState>();
             if let Ok(connection) = state.0.lock() {
-                let status = if delivered { "delivered" } else { "failed" };
+                let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
+                let error = if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) };
                 let _ = connection.execute(
                     "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
-                    params![status, if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) }, notice.execution_id],
+                    params![status, error, notice.execution_id],
+                );
+                let _ = connection.execute(
+                    "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
+                    params![error, now_unix(), notice.execution_id],
                 );
             }
-            let _ = app.emit("reminder-fired", notice.clone());
-            show_reminder_popup(&app, &notice);
+            if notice.attempt_count == 1 {
+                let _ = app.emit("reminder-fired", notice.clone());
+                show_reminder_popup(&app, &notice);
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 }
-
 #[tauri::command]
 fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
     show_management_center(app.clone())?;
@@ -1008,7 +1077,7 @@ fn restore_database_connection(
     }
     let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
-    if version != 1 {
+    if version != storage::CURRENT_SCHEMA_VERSION {
         return Err(format!("Unsupported backup schema version: {version}"));
     }
     {
@@ -1417,6 +1486,19 @@ mod reminder_tests {
     fn unknown_recurrence_is_rejected() {
         let now = chrono::Local::now().timestamp();
         assert!(next_recurrence_after(now, "hourly", now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod reminder_retry_tests {
+    use super::reminder_retry_delay_seconds;
+
+    #[test]
+    fn retries_use_bounded_backoff_and_stop_after_three_attempts() {
+        assert_eq!(reminder_retry_delay_seconds(1), Some(5));
+        assert_eq!(reminder_retry_delay_seconds(2), Some(30));
+        assert_eq!(reminder_retry_delay_seconds(3), None);
+        assert_eq!(reminder_retry_delay_seconds(4), None);
     }
 }
 
