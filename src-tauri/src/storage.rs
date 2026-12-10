@@ -16,6 +16,47 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 mod tests {
     use super::*;
 
+
+
+    #[test]
+    fn deleting_a_note_cascades_window_and_note_links_but_not_tasks() {
+        let connection = open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('note-1', 'Note', 1, 1)",
+            [],
+        ).expect("note should be inserted");
+        connection.execute(
+            "INSERT INTO note_windows (id, note_id, updated_at) VALUES ('window-1', 'note-1', 1)",
+            [],
+        ).expect("note window should be inserted");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('task-1', 'Task', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO note_tasks (note_id, task_id, sort_order) VALUES ('note-1', 'task-1', 0)",
+            [],
+        ).expect("note task link should be inserted");
+
+        connection.execute("DELETE FROM notes WHERE id = 'note-1'", [])
+            .expect("note should be deleted");
+        let windows: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM note_windows WHERE note_id = 'note-1'",
+            [], |row| row.get(0),
+        ).expect("window count should be readable");
+        let links: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM note_tasks WHERE note_id = 'note-1'",
+            [], |row| row.get(0),
+        ).expect("note-task link count should be readable");
+        let tasks: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id = 'task-1'",
+            [], |row| row.get(0),
+        ).expect("task count should be readable");
+        assert_eq!(windows, 0, "deleting a note should remove its window state");
+        assert_eq!(links, 0, "deleting a note should remove its note-task links");
+        assert_eq!(tasks, 1, "deleting a note must not delete its tasks");
+    }
+
     #[test]
     fn initializes_versioned_schema() {
         let connection = open(Path::new(":memory:")).expect("schema should initialize");
