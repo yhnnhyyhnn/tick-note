@@ -1081,11 +1081,39 @@ fn restore_database_connection(
     }
     let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
-    if version != storage::CURRENT_SCHEMA_VERSION {
+    if version < 1 || version > storage::CURRENT_SCHEMA_VERSION {
         return Err(format!("Unsupported backup schema version: {version}"));
     }
+
+    // Normalize an older backup in memory so restore upgrades it without
+    // modifying the user's original backup file.
+    let mut normalized_source = rusqlite::Connection::open_in_memory()
+        .map_err(|e| e.to_string())?;
     {
-        let backup = rusqlite::backup::Backup::new(source, destination)
+        let backup = rusqlite::backup::Backup::new(source, &mut normalized_source)
+            .map_err(|e| e.to_string())?;
+        backup.run_to_completion(5, std::time::Duration::from_millis(250), None)
+            .map_err(|e| e.to_string())?;
+    }
+    normalized_source.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| e.to_string())?;
+    storage::migrate(&normalized_source).map_err(|e| e.to_string())?;
+
+    let normalized_integrity: String = normalized_source
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if normalized_integrity != "ok" {
+        return Err(format!("Migrated backup integrity check failed: {normalized_integrity}"));
+    }
+    let normalized_version: i64 = normalized_source
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if normalized_version != storage::CURRENT_SCHEMA_VERSION {
+        return Err(format!("Unsupported backup schema version: {normalized_version}"));
+    }
+
+    {
+        let backup = rusqlite::backup::Backup::new(&normalized_source, destination)
             .map_err(|e| e.to_string())?;
         backup.run_to_completion(5, std::time::Duration::from_millis(250), None)
             .map_err(|e| e.to_string())?;
@@ -1626,6 +1654,36 @@ mod backup_restore_tests {
         ).expect("old row count should be readable");
         assert_eq!(restored_title, "From backup");
         assert_eq!(old_rows, 0, "restore must replace pre-existing destination data");
+    }
+
+    #[test]
+    fn backup_restore_migrates_v1_backup_without_mutating_source() {
+        let source = rusqlite::Connection::open_in_memory().expect("legacy backup should open");
+        source.execute_batch(include_str!("../migrations/0001_initial.sql"))
+            .expect("legacy v1 schema should initialize");
+        source.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('legacy-note', 'Legacy backup', 1, 1)",
+            [],
+        ).expect("legacy note should be inserted");
+        let mut destination = storage::open(Path::new(":memory:"))
+            .expect("current destination schema should initialize");
+
+        restore_database_connection(&source, &mut destination)
+            .expect("v1 backup should be migrated and restored");
+
+        let restored_title: String = destination.query_row(
+            "SELECT title FROM notes WHERE id = 'legacy-note'",
+            [], |row| row.get(0),
+        ).expect("legacy note should be restored");
+        let source_version: i64 = source.query_row(
+            "PRAGMA user_version", [], |row| row.get(0),
+        ).expect("source schema version should be readable");
+        let destination_version: i64 = destination.query_row(
+            "PRAGMA user_version", [], |row| row.get(0),
+        ).expect("destination schema version should be readable");
+        assert_eq!(restored_title, "Legacy backup");
+        assert_eq!(source_version, 1, "the original backup must remain unchanged");
+        assert_eq!(destination_version, storage::CURRENT_SCHEMA_VERSION);
     }
 
     #[test]
