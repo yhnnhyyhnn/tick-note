@@ -101,6 +101,14 @@ async function saveTaskEdit() {
 }
 
 const taskView = ref<"list" | "board">("list");
+const taskSearch = ref("");
+const taskStatusFilter = ref("all");
+const filteredTasks = computed(() => tasks.value.filter((task) => {
+  const query = taskSearch.value.trim().toLocaleLowerCase();
+  const matchesText = !query || (task.title + " " + task.description).toLocaleLowerCase().includes(query);
+  const matchesStatus = taskStatusFilter.value === "all" || task.status === taskStatusFilter.value;
+  return matchesText && matchesStatus;
+}));
 const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
 const backupStatus = ref("");
@@ -141,9 +149,9 @@ const weeklyTrend = computed(() => Array.from({length:7}, (_, index) => {
 }));
 const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item) => item.count)));
 const boardColumns = computed(() => [
-  {id:"todo",title:"待办",items:tasks.value.filter((task)=>task.status==="todo")},
-  {id:"in_progress",title:"进行中",items:tasks.value.filter((task)=>task.status==="in_progress")},
-  {id:"completed",title:"已完成",items:tasks.value.filter((task)=>task.status==="completed")}
+  {id:"todo",title:"待办",items:filteredTasks.value.filter((task)=>task.status==="todo")},
+  {id:"in_progress",title:"进行中",items:filteredTasks.value.filter((task)=>task.status==="in_progress")},
+  {id:"completed",title:"已完成",items:filteredTasks.value.filter((task)=>task.status==="completed")}
 ]);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
@@ -462,9 +470,17 @@ onBeforeUnmount(() => {
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
           <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskRecurrence" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天重复</option><option value="weekly">每周重复</option><option value="monthly">每月重复</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
+          <div class="task-filter-toolbar">
+            <input v-model="taskSearch" type="search" placeholder="搜索任务标题或描述…" aria-label="搜索任务"/>
+            <select v-model="taskStatusFilter" aria-label="按状态筛选">
+              <option value="all">全部状态</option><option value="todo">待办</option><option value="in_progress">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option>
+            </select>
+            <button v-if="taskSearch || taskStatusFilter !== 'all'" class="text-button" @click="taskSearch=''; taskStatusFilter='all'">清除筛选</button>
+            <span>{{filteredTasks.length}} / {{tasks.length}} 项</span>
+          </div>
           <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
-            <div v-if="tasks.length"><div v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button></div></div>
-            <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
+            <div v-if="filteredTasks.length"><div v-for="task in filteredTasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><button class="task-text task-open-button" :class="{done:task.status==='completed'}" @click="editTask(task)">{{task.title}}</button><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time><button class="text-button task-edit-button" @click="editTask(task)">编辑</button></div></div>
+            <div v-else class="empty-tasks">{{tasks.length ? "没有符合当前搜索和筛选条件的任务。" : "还没有任务，先添加一件要做的事吧。"}}</div>
             <form v-if="editingTaskId" class="task-edit-panel" @submit.prevent="saveTaskEdit">
               <div class="panel-heading"><div><h2>编辑任务</h2><p>修改后会同步更新本地任务记录和关联提醒。</p></div><button type="button" class="text-button" @click="cancelTaskEdit">取消</button></div>
               <input v-model="editTaskTitle" maxlength="240" required placeholder="任务标题"/>
