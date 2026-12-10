@@ -266,6 +266,7 @@ fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, S
 fn update_task_details(
     db: State<'_, storage::DbState>, id: String, title: String, description: String,
     status: String, priority: i64, category_id: Option<String>, due_at: Option<i64>,
+    tag_ids: Vec<String>,
 ) -> Result<(), String> {
     let title = title.trim();
     if title.is_empty() || title.chars().count() > 240 {
@@ -274,6 +275,7 @@ fn update_task_details(
     if !["todo", "in_progress", "completed", "cancelled"].contains(&status.as_str()) {
         return Err("Unsupported task status".to_string());
     }
+    if tag_ids.len() > 20 { return Err("A task can have at most 20 tags".to_string()); }
     let now = now_unix();
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
@@ -282,6 +284,15 @@ fn update_task_details(
         params![title, description, status, priority.clamp(1, 4), category_id, due_at, now, id],
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Task not found".to_string()); }
+    tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    let mut inserted_tag_ids: Vec<String> = Vec::new();
+    for tag_id in tag_ids {
+        if inserted_tag_ids.contains(&tag_id) { continue; }
+        tx.execute("INSERT INTO task_tags (task_id, tag_id) VALUES (?1, ?2)", params![id, tag_id])
+            .map_err(|e| e.to_string())?;
+        inserted_tag_ids.push(tag_id);
+    }
     if let Some(due) = due_at {
         tx.execute(
             "UPDATE reminders SET trigger_at = ?1, next_fire_at = CASE WHEN is_enabled = 1 THEN ?1 - COALESCE(lead_minutes, 0) * 60 ELSE next_fire_at END, updated_at = ?2 WHERE task_id = ?3",
