@@ -700,6 +700,7 @@ struct ReminderRecord {
     task_id: String,
     task_title: String,
     next_fire_at: Option<i64>,
+    trigger_at: i64,
     lead_minutes: Option<i64>,
     recurrence_rule: Option<String>,
     is_enabled: bool,
@@ -741,11 +742,11 @@ fn create_reminder(
 fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(ReminderRecord {
         id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
-        next_fire_at: row.get(3)?, lead_minutes: row.get(4)?, recurrence_rule: row.get(5)?, is_enabled: row.get(6)?,
+        next_fire_at: row.get(3)?, trigger_at: row.get(4)?, lead_minutes: row.get(5)?, recurrence_rule: row.get(6)?, is_enabled: row.get(7)?,
     })).map_err(|e| e.to_string())?;
     let mut reminders = Vec::new();
     for row in rows { reminders.push(row.map_err(|e| e.to_string())?); }
@@ -780,6 +781,44 @@ fn set_reminder_enabled(
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Reminder not found".to_string()); }
     Ok(())
+}
+
+#[tauri::command]
+fn update_reminder_schedule(
+    db: State<'_, storage::DbState>,
+    id: String,
+    due_at: i64,
+    lead_minutes: Option<i64>,
+    recurrence_rule: Option<String>,
+) -> Result<(), String> {
+    let now = now_unix();
+    if due_at <= now { return Err("Reminder time must be in the future".to_string()); }
+    if let Some(rule) = recurrence_rule.as_deref() {
+        if !["daily", "weekly", "monthly"].contains(&rule) {
+            return Err("Unsupported recurrence rule".to_string());
+        }
+    }
+    let lead = lead_minutes.unwrap_or(0).clamp(0, 10080);
+    let next_fire_at = due_at.saturating_sub(lead.saturating_mul(60));
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let (status, deleted_at): (String, Option<i64>) = tx.query_row(
+        "SELECT t.status, t.deleted_at FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| "Reminder not found".to_string())?;
+    if deleted_at.is_some() || !["todo", "in_progress"].contains(&status.as_str()) {
+        return Err("Only active tasks can have their reminder schedule edited".to_string());
+    }
+    tx.execute(
+        "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = (SELECT task_id FROM reminders WHERE id = ?3)",
+        params![due_at, now, id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminders SET trigger_at = ?1, lead_minutes = ?2, recurrence_rule = ?3, next_fire_at = ?4, updated_at = ?5 WHERE id = ?6",
+        params![due_at, lead, recurrence_rule, next_fire_at, now, id],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1249,6 +1288,7 @@ pub fn run() {
             create_reminder,
             list_reminders,
             set_reminder_enabled,
+            update_reminder_schedule,
             delete_reminder,
             backup_database,
             restore_database,
