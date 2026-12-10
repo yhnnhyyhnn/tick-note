@@ -135,17 +135,22 @@ async function toggleCompact() {
     console.warn("Unable to persist note display mode", error);
   }
 }
-async function flushPendingNoteSave() {
+async function flushPendingNoteSave(): Promise<boolean> {
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
   }
   if (isNoteWindow && !saved.value) {
-    await persistNote();
+    return await persistNote();
   }
+  return true;
 }
 async function hideCurrent() {
-  await flushPendingNoteSave();
+  const flushed = await flushPendingNoteSave();
+  if (!flushed) {
+    window.alert("便签保存失败，暂未隐藏窗口。请检查后重试。");
+    return;
+  }
   try { await invoke("hide_current_window"); } catch { window.close(); }
 }
 async function loadTasks() {
@@ -236,12 +241,14 @@ function selectCalendarTask(id: string) {
   activeNav.value = "tasks";
   taskView.value = "list";
 }
-async function persistNote() {
+async function persistNote(): Promise<boolean> {
   try {
     await invoke("save_note", { id: noteId, title: title.value, content: body.value });
     saved.value = true;
+    return true;
   } catch (error) {
-    console.warn("Note persistence is available in the Tauri desktop runtime", error);
+    console.warn("Unable to persist note changes", error);
+    return false;
   }
 }
 async function persistAppearance() {
