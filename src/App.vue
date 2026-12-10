@@ -12,12 +12,10 @@ const saved = ref(true);
 const pinned = ref(true);
 const compact = ref(false);
 const activeNav = ref("overview");
-const tasks = ref([
-  { id: 1, text: "完成 Tick Note 产品方案", done: true, due: "今天 14:00" },
-  { id: 2, text: "验证桌面悬浮便签窗口", done: false, due: "今天 16:30" },
-  { id: 3, text: "梳理提醒调度边界", done: false, due: "明天 10:00" }
-]);
-const completed = computed(() => tasks.value.filter((task) => task.done).length);
+type TaskItem = {id:string;title:string;description:string;status:string;priority:number;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
+const tasks = ref<TaskItem[]>([]);
+const newTaskTitle = ref("");
+const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
 const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
 const noteSearch = ref("");
 const filteredNotes = computed(() => notes.value.filter((note) => (note.title + " " + note.content).toLowerCase().includes(noteSearch.value.toLowerCase())));
@@ -45,9 +43,29 @@ async function togglePin() {
 async function hideCurrent() {
   try { await getCurrentWindow().hide(); } catch { window.close(); }
 }
-function toggleTask(id: number) {
+async function loadTasks() {
+  try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
+  catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
+}
+async function createTask() {
+  const cleanTitle = newTaskTitle.value.trim();
+  if (!cleanTitle) return;
+  try {
+    await invoke("create_task", { title: cleanTitle, description: "", dueAt: null, priority: 2, noteId: null });
+    newTaskTitle.value = "";
+    await loadTasks();
+  } catch (error) { console.error("Unable to create task", error); }
+}
+async function toggleTask(id: string) {
   const task = tasks.value.find((item) => item.id === id);
-  if (task) task.done = !task.done;
+  if (!task) return;
+  const status = task.status === "completed" ? "todo" : "completed";
+  try { await invoke("update_task_status", { id, status }); await loadTasks(); }
+  catch (error) { console.error("Unable to update task", error); }
+}
+function formatDue(timestamp: number | null) {
+  if (!timestamp) return "未设置截止时间";
+  return new Date(timestamp * 1000).toLocaleString();
 }
 async function persistNote() {
   try {
@@ -64,7 +82,7 @@ function markEditing() {
 }
 onMounted(async () => {
   document.body.dataset.surface = isNoteWindow ? "note" : "manager";
-  if (!isNoteWindow) await loadNotes();
+  if (!isNoteWindow) { await loadNotes(); await loadTasks(); }
   if (isNoteWindow) {
     try {
       const records = await invoke<Array<{id:string;title:string;content:string}>>("list_notes");
@@ -124,7 +142,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <div class="content-grid">
             <article class="panel task-panel"><div class="panel-heading"><div><h2>今日任务</h2><p>今天值得优先处理的事项</p></div><button class="text-button" @click="activeNav='tasks'">查看全部 →</button></div>
               <div class="task-progress"><div><strong>{{completed}} / {{tasks.length}}</strong><span>已完成</span></div><div class="progress-track"><i :style="{width:(completed/tasks.length*100)+'%'}"></i></div></div>
-              <label v-for="task in tasks" :key="task.id" class="task-row"><input type="checkbox" :checked="task.done" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.done}">{{task.text}}</span><time>{{task.due}}</time></label>
+              <label v-for="task in tasks.slice(0, 4)" :key="task.id" class="task-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><time>{{formatDue(task.due_at)}}</time></label>
             </article>
             <article class="panel trend-panel"><div class="panel-heading"><div><h2>本周完成趋势</h2><p>任务完成数量</p></div><button class="select-pill">本周⌄</button></div><div class="chart-placeholder"><div v-for="(height,index) in [32,54,42,72,48,88,62]" :key="index" class="bar-column"><i :style="{height:height+'%'}"></i><small>{{['一','二','三','四','五','六','日'][index]}}</small></div></div></article>
           </div>
@@ -135,6 +153,14 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <div class="notes-toolbar"><input v-model="noteSearch" class="notes-search" placeholder="搜索便签标题或内容…" /><span>{{ filteredNotes.length }} 张便签</span></div>
           <div v-if="filteredNotes.length" class="managed-note-grid"><button v-for="note in filteredNotes" :key="note.id" class="managed-note" @click="openNoteWindow(note.id)"><strong>{{ note.title || "未命名便签" }}</strong><p>{{ note.content || "暂无内容" }}</p><small>更新于 {{ new Date(note.updated_at * 1000).toLocaleString() }}</small></button></div>
           <article v-else class="panel placeholder-panel"><div class="placeholder-icon">▤</div><h2>{{ noteSearch ? "没有找到匹配的便签" : "还没有便签" }}</h2><p>{{ noteSearch ? "尝试更换搜索关键词。" : "创建第一张桌面便签，随时记录灵感和任务。" }}</p><button class="primary-button" @click="createNote">创建第一张便签</button></article>
+        </template>
+        <template v-else-if="activeNav==='tasks'">
+          <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div></div>
+          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><button class="primary-button" type="submit">添加任务</button></form>
+          <article class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
+            <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
+            <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
+          </article>
         </template>
         <template v-else>
           <div class="page-heading"><div><div class="date-label">TICK NOTE WORKSPACE</div><h1>{{activeNav==='notes'?'我的便签':activeNav==='tasks'?'任务中心':activeNav==='calendar'?'日历视图':'统计分析'}}</h1><p>此页面正在按产品规格逐步实现。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
