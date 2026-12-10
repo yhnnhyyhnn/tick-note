@@ -245,6 +245,9 @@ async function flushPendingNoteSave(): Promise<boolean> {
   }
   return true;
 }
+function handleNoteWindowBlur() {
+  if (isNoteWindow) void flushPendingNoteSave();
+}
 async function hideCurrent() {
   const flushed = await flushPendingNoteSave();
   if (!flushed) {
@@ -474,6 +477,7 @@ function markEditing() {
 }
 onMounted(async () => {
   document.body.dataset.surface = isNoteWindow ? "note" : isReminderWindow ? "reminder" : "manager";
+  if (isNoteWindow) window.addEventListener("blur", handleNoteWindowBlur);
   if (isReminderWindow) {
     try {
       const task = await invoke<TaskItem>("get_task", { id: reminderTaskId });
@@ -518,6 +522,7 @@ onMounted(async () => {
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
 onBeforeUnmount(() => {
+  window.removeEventListener("blur", handleNoteWindowBlur);
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
