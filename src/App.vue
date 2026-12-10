@@ -519,6 +519,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div v-else class="empty-tasks">目前没有提醒。创建带截止时间的任务即可添加提醒。</div>
+            <p v-if="backupStatus" class="backup-status">{{backupStatus}}</p>
           </article>
         </template>
         <template v-else-if="activeNav==='calendar'">
