@@ -34,14 +34,8 @@ fn create_note_window(
 ) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{id}");
-    if let Some(existing) = app.get_webview_window(&label) {
-        existing.show().map_err(|e| e.to_string())?;
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(label);
-    }
-
     let now = now_unix();
-    {
+    let (x, y, width, height, always_on_top) = {
         let connection = db.0.lock().map_err(|e| e.to_string())?;
         connection.execute(
             "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
@@ -55,24 +49,44 @@ fn create_note_window(
             "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
             params![now, id],
         ).map_err(|e| e.to_string())?;
+        connection.query_row(
+            "SELECT x, y, width, height, always_on_top FROM note_windows WHERE note_id = ?1",
+            params![id],
+            |row| Ok((
+                row.get::<_, Option<f64>>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, bool>(4)?,
+            )),
+        ).map_err(|e| e.to_string())?
+    };
+
+    if let Some(existing) = app.get_webview_window(&label) {
+        existing.show().map_err(|e| e.to_string())?;
+        existing.set_focus().map_err(|e| e.to_string())?;
+        return Ok(label);
     }
 
-    WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("index.html?surface=note&id={id}").into()),
     )
     .title("Tick Note")
-    .inner_size(360.0, 300.0)
+    .inner_size(width, height)
     .min_inner_size(260.0, 180.0)
     .decorations(false)
     .transparent(true)
-    .always_on_top(true)
+    .always_on_top(always_on_top)
     .skip_taskbar(true)
     .resizable(true)
-    .visible(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    .visible(true);
+    let builder = match (x, y) {
+        (Some(x), Some(y)) => builder.position(x, y),
+        _ => builder,
+    };
+    builder.build().map_err(|e| e.to_string())?;
 
     Ok(label)
 }
@@ -141,6 +155,46 @@ fn list_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String
         notes.push(row.map_err(|e| e.to_string())?);
     }
     Ok(notes)
+}
+
+#[derive(Serialize)]
+struct NoteWindowState {
+    always_on_top: bool,
+    display_mode: String,
+}
+
+#[tauri::command]
+fn get_note_window_state(
+    db: State<'_, storage::DbState>,
+    id: String,
+) -> Result<NoteWindowState, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.query_row(
+        "SELECT always_on_top, display_mode FROM note_windows WHERE note_id = ?1",
+        params![id],
+        |row| Ok(NoteWindowState {
+            always_on_top: row.get(0)?,
+            display_mode: row.get(1)?,
+        }),
+    ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_note_display_mode(
+    db: State<'_, storage::DbState>,
+    id: String,
+    display_mode: String,
+) -> Result<(), String> {
+    if !["normal", "compact"].contains(&display_mode.as_str()) {
+        return Err("Unsupported note display mode".to_string());
+    }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE note_windows SET display_mode = ?1, updated_at = ?2 WHERE note_id = ?3",
+        params![display_mode, now_unix(), id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Note window not found".to_string()); }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -364,6 +418,7 @@ struct ReminderRecord {
     task_title: String,
     next_fire_at: Option<i64>,
     lead_minutes: Option<i64>,
+    recurrence_rule: Option<String>,
     is_enabled: bool,
 }
 
@@ -373,8 +428,14 @@ fn create_reminder(
     task_id: String,
     due_at: i64,
     lead_minutes: Option<i64>,
+    recurrence_rule: Option<String>,
 ) -> Result<String, String> {
     let lead = lead_minutes.unwrap_or(0).clamp(0, 10080);
+    if let Some(rule) = recurrence_rule.as_deref() {
+        if !["daily", "weekly", "monthly"].contains(&rule) {
+            return Err("Unsupported recurrence rule".to_string());
+        }
+    }
     let fire_at = due_at.saturating_sub(lead.saturating_mul(60));
     let now = now_unix();
     let id = uuid::Uuid::new_v4().to_string();
@@ -385,8 +446,8 @@ fn create_reminder(
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Task not found".to_string()); }
     connection.execute(
-        "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'local', 1, ?6, ?7, ?7)",
-        params![id, task_id, if lead > 0 { "before_due" } else { "due_time" }, due_at, lead, fire_at, now],
+        "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', 1, ?7, ?8, ?8)",
+        params![id, task_id, if lead > 0 { "before_due" } else { "due_time" }, due_at, lead, recurrence_rule, fire_at, now],
     ).map_err(|e| e.to_string())?;
     Ok(id)
 }
@@ -395,15 +456,37 @@ fn create_reminder(
 fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.lead_minutes, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id ORDER BY r.next_fire_at"
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.lead_minutes, r.recurrence_rule, r.is_enabled FROM reminders r JOIN tasks t ON t.id = r.task_id ORDER BY r.next_fire_at"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(ReminderRecord {
         id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
-        next_fire_at: row.get(3)?, lead_minutes: row.get(4)?, is_enabled: row.get(5)?,
+        next_fire_at: row.get(3)?, lead_minutes: row.get(4)?, recurrence_rule: row.get(5)?, is_enabled: row.get(6)?,
     })).map_err(|e| e.to_string())?;
     let mut reminders = Vec::new();
     for row in rows { reminders.push(row.map_err(|e| e.to_string())?); }
     Ok(reminders)
+}
+
+fn next_recurrence_after(scheduled_at: i64, rule: &str, now: i64) -> Option<i64> {
+    use chrono::{Duration, Months, TimeZone};
+    let mut cursor = scheduled_at;
+    for _ in 0..1000 {
+        let local = chrono::Local.timestamp_opt(cursor, 0).single()?;
+        let naive = match rule {
+            "daily" => local.naive_local() + Duration::days(1),
+            "weekly" => local.naive_local() + Duration::weeks(1),
+            "monthly" => local.naive_local().checked_add_months(Months::new(1))?,
+            _ => return None,
+        };
+        let next = chrono::Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| chrono::Local.from_local_datetime(&naive).latest())?
+            .timestamp();
+        if next > now { return Some(next); }
+        cursor = next;
+    }
+    None
 }
 
 fn start_reminder_scheduler(app: AppHandle) {
@@ -413,16 +496,16 @@ fn start_reminder_scheduler(app: AppHandle) {
             let now = now_unix();
             let mut notices = Vec::new();
             let items = match connection.prepare(
-                "SELECT r.id, r.task_id, t.title, r.next_fire_at FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
+                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1 AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
             ) {
                 Ok(mut statement) => statement.query_map(params![now], |row| Ok((
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
+                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, Option<String>>(4)?,
                 ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
                 Err(_) => Vec::new(),
             };
             if let Ok(tx) = connection.transaction() {
-                for (reminder_id, task_id, title, scheduled_at) in items {
+                for (reminder_id, task_id, title, scheduled_at, recurrence_rule) in items {
                     let occurrence_key = scheduled_at.to_string();
                     let execution_id = uuid::Uuid::new_v4().to_string();
                     let inserted = tx.execute(
@@ -430,10 +513,24 @@ fn start_reminder_scheduler(app: AppHandle) {
                         params![execution_id, reminder_id, occurrence_key, scheduled_at, now],
                     ).unwrap_or(0);
                     if inserted > 0 {
-                        let _ = tx.execute(
-                            "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
-                            params![now, reminder_id],
-                        );
+                        if let Some(rule) = recurrence_rule.as_deref() {
+                            if let Some(next_fire_at) = next_recurrence_after(scheduled_at, rule, now) {
+                                let _ = tx.execute(
+                                    "UPDATE reminders SET is_enabled = 1, next_fire_at = ?1, last_fired_at = ?2, updated_at = ?2 WHERE id = ?3",
+                                    params![next_fire_at, now, reminder_id],
+                                );
+                            } else {
+                                let _ = tx.execute(
+                                    "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
+                                    params![now, reminder_id],
+                                );
+                            }
+                        } else {
+                            let _ = tx.execute(
+                                "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
+                                params![now, reminder_id],
+                            );
+                        }
                         notices.push(ReminderNotice { reminder_id, execution_id, task_id, title, scheduled_at });
                     }
                 }
@@ -758,6 +855,8 @@ pub fn run() {
             save_note,
             update_note_appearance,
             list_notes,
+            get_note_window_state,
+            set_note_display_mode,
             create_task,
             get_task,
             list_note_tasks,
@@ -808,4 +907,33 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
+}
+
+#[cfg(test)]
+mod reminder_tests {
+    use super::next_recurrence_after;
+
+    #[test]
+    fn daily_recurrence_moves_to_a_future_local_time() {
+        let now = chrono::Local::now().timestamp();
+        let scheduled_at = now - 2 * 86400;
+        let next = next_recurrence_after(scheduled_at, "daily", now)
+            .expect("daily recurrence should produce a future occurrence");
+        assert!(next > now);
+    }
+
+    #[test]
+    fn weekly_recurrence_moves_forward_by_a_week() {
+        let now = chrono::Local::now().timestamp();
+        let scheduled_at = now - 8 * 86400;
+        let next = next_recurrence_after(scheduled_at, "weekly", now)
+            .expect("weekly recurrence should produce a future occurrence");
+        assert!(next > now);
+    }
+
+    #[test]
+    fn unknown_recurrence_is_rejected() {
+        let now = chrono::Local::now().timestamp();
+        assert!(next_recurrence_after(now, "hourly", now).is_none());
+    }
 }

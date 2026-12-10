@@ -39,6 +39,7 @@ const tasks = ref<TaskItem[]>([]);
 const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
+const newTaskRecurrence = ref("none");
 const newTaskCategory = ref("");
 const categories = ref<Array<{id:string;name:string;color:string;sort_order:number}>>([]);
 const newCategoryName = ref("");
@@ -126,6 +127,14 @@ async function togglePin() {
   try { await invoke("set_current_window_pin", { pinned: pinned.value }); }
   catch (error) { console.warn("Pin preview only", error); }
 }
+async function toggleCompact() {
+  compact.value = !compact.value;
+  try {
+    await invoke("set_note_display_mode", { id: noteId, displayMode: compact.value ? "compact" : "normal" });
+  } catch (error) {
+    console.warn("Unable to persist note display mode", error);
+  }
+}
 async function hideCurrent() {
   try { await invoke("hide_current_window"); } catch { window.close(); }
 }
@@ -187,11 +196,12 @@ async function createTask() {
     const dueAt = newTaskDue.value ? Math.floor(new Date(newTaskDue.value).getTime() / 1000) : null;
     const taskId = await invoke<string>("create_task", { title: cleanTitle, description: "", dueAt, priority: 2, noteId: null, categoryId: newTaskCategory.value || null });
     if (dueAt !== null) {
-      await invoke("create_reminder", { taskId, dueAt, leadMinutes: newTaskLead.value });
+      await invoke("create_reminder", { taskId, dueAt, leadMinutes: newTaskLead.value, recurrenceRule: newTaskRecurrence.value === "none" ? null : newTaskRecurrence.value });
     }
     newTaskTitle.value = "";
     newTaskDue.value = "";
     newTaskLead.value = 0;
+    newTaskRecurrence.value = "none";
     newTaskCategory.value = "";
     await loadTasks();
     await loadDashboardStats();
@@ -283,6 +293,13 @@ onMounted(async () => {
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
+    try {
+      const windowState = await invoke<{always_on_top:boolean;display_mode:string}>("get_note_window_state", { id: noteId });
+      pinned.value = windowState.always_on_top;
+      compact.value = windowState.display_mode === "compact";
+    } catch (error) {
+      console.warn("Note window state is available in the Tauri desktop runtime", error);
+    }
     await loadNoteTasks();
     try {
       const records = await invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes");
@@ -305,7 +322,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
     <header class="note-toolbar" data-tauri-drag-region>
       <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="theme-controls"><button v-for="theme in noteThemes" :key="theme.id" class="theme-swatch" :title="theme.label" :style="{background:theme.color}" :class="{selected:noteTheme===theme.id}" @click="setNoteTheme(theme.id)"></button></div><input v-model.number="noteOpacity" class="opacity-control" type="range" min="0.25" max="1" step="0.05" aria-label="便签透明度" @change="persistAppearance"/><div class="toolbar-spacer"></div>
       <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
-      <button class="icon-button" title="迷你模式" @click="compact = !compact">↕</button>
+      <button class="icon-button" title="迷你模式" @click="toggleCompact">↕</button>
       <button class="icon-button" title="隐藏便签" @click="hideCurrent">×</button>
     </header>
     <section class="note-content">
@@ -361,7 +378,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
         </template>
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
-          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
+          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskRecurrence" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天重复</option><option value="weekly">每周重复</option><option value="monthly">每月重复</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
           <article v-if="taskView==='list'" class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
             <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
