@@ -1,13 +1,54 @@
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+mod storage;
+
+use rusqlite::params;
+use serde::Serialize;
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+#[derive(Serialize)]
+struct NoteRecord {
+    id: String,
+    title: String,
+    content: String,
+    note_type: String,
+    color_theme: String,
+    opacity: f64,
+    font_size: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
 
 #[tauri::command]
-fn create_note_window(app: AppHandle, note_id: Option<String>) -> Result<String, String> {
+fn create_note_window(
+    app: AppHandle,
+    db: State<'_, storage::DbState>,
+    note_id: Option<String>,
+) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{}", id.replace('-', ""));
     if let Some(existing) = app.get_webview_window(&label) {
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
         return Ok(label);
+    }
+
+    let now = now_unix();
+    {
+        let connection = db.0.lock().map_err(|e| e.to_string())?;
+        connection.execute(
+            "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
+            params![id, now],
+        ).map_err(|e| e.to_string())?;
+        connection.execute(
+            "INSERT OR IGNORE INTO note_windows (id, note_id, updated_at) VALUES (?1, ?2, ?3)",
+            params![uuid::Uuid::new_v4().to_string(), id, now],
+        ).map_err(|e| e.to_string())?;
     }
 
     WebviewWindowBuilder::new(
@@ -31,6 +72,51 @@ fn create_note_window(app: AppHandle, note_id: Option<String>) -> Result<String,
 }
 
 #[tauri::command]
+fn save_note(
+    db: State<'_, storage::DbState>,
+    id: String,
+    title: String,
+    content: String,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE notes SET title = ?1, content = ?2, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL",
+        params![title, content, now_unix(), id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("Note not found".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at FROM notes WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| {
+        Ok(NoteRecord {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            content: row.get(2)?,
+            note_type: row.get(3)?,
+            color_theme: row.get(4)?,
+            opacity: row.get(5)?,
+            font_size: row.get(6)?,
+            created_at: row.get(7)?,
+            updated_at: row.get(8)?,
+        })
+    }).map_err(|e| e.to_string())?;
+
+    let mut notes = Vec::new();
+    for row in rows {
+        notes.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(notes)
+}
+
+#[tauri::command]
 fn set_current_window_pin(window: tauri::WebviewWindow, pinned: bool) -> Result<(), String> {
     window.set_always_on_top(pinned).map_err(|e| e.to_string())
 }
@@ -51,8 +137,18 @@ fn show_management_center(app: AppHandle) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let app_data_dir = app.path().app_data_dir().expect("Unable to resolve app data directory");
+            std::fs::create_dir_all(&app_data_dir).expect("Unable to create app data directory");
+            let connection = storage::open(&app_data_dir.join("tick-note.sqlite"))
+                .expect("Unable to initialize Tick Note database");
+            app.manage(storage::DbState(std::sync::Mutex::new(connection)));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             create_note_window,
+            save_note,
+            list_notes,
             set_current_window_pin,
             hide_current_window,
             show_management_center
