@@ -51,7 +51,9 @@ test("custom range includes the complete local end date and rejects reversed dat
     assert.equal(new Date(bounds.end * 1000).getDate(), 4);
     assert.equal(bounds.end - bounds.start, 3 * 24 * 3600);
     const fallback = getAnalyticsBounds("custom", localNoon("2026-04-10"), "2026-04-04", "2026-04-03");
-    assert.equal(fallback.start, getAnalyticsBounds("month", localNoon("2026-04-10")).start);\n    const invalid = getAnalyticsBounds("custom", localNoon("2026-04-10"), "2026-02-30", "2026-03-02");\n    assert.equal(invalid.start, fallback.start);
+    assert.equal(fallback.start, getAnalyticsBounds("month", localNoon("2026-04-10")).start);
+    const invalid = getAnalyticsBounds("custom", localNoon("2026-04-10"), "2026-02-30", "2026-03-02");
+    assert.equal(invalid.start, fallback.start);
   });
 });
 
