@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -18,6 +18,7 @@ const tasks = ref([
   { id: 3, text: "梳理提醒调度边界", done: false, due: "明天 10:00" }
 ]);
 const completed = computed(() => tasks.value.filter((task) => task.done).length);
+let saveTimer: number | undefined;
 
 async function createNote() {
   try { await invoke("create_note_window", { noteId: crypto.randomUUID() }); }
@@ -35,11 +36,30 @@ function toggleTask(id: number) {
   const task = tasks.value.find((item) => item.id === id);
   if (task) task.done = !task.done;
 }
+async function persistNote() {
+  try {
+    await invoke("save_note", { id: noteId, title: title.value, content: body.value });
+    saved.value = true;
+  } catch (error) {
+    console.warn("Note persistence is available in the Tauri desktop runtime", error);
+  }
+}
 function markEditing() {
   saved.value = false;
-  window.setTimeout(() => (saved.value = true), 450);
+  if (saveTimer !== undefined) window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => { void persistNote(); }, 450);
 }
-onMounted(() => { document.body.dataset.surface = isNoteWindow ? "note" : "manager"; });
+onMounted(async () => {
+  document.body.dataset.surface = isNoteWindow ? "note" : "manager";
+  if (isNoteWindow) {
+    try {
+      const records = await invoke<Array<{id:string;title:string;content:string}>>("list_notes");
+      const record = records.find((item) => item.id === noteId);
+      if (record) { title.value = record.title; body.value = record.content; }
+    } catch (error) { console.warn("Note loading is available in the Tauri desktop runtime", error); }
+  }
+});
+onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTimer); });
 </script>
 
 <template>
