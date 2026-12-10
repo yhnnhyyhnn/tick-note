@@ -618,7 +618,6 @@ fn restore_note_windows(app: &AppHandle) {
     }
 }
 
-#[tauri::command]
 fn show_tasks_center(app: AppHandle) -> Result<(), String> {
     show_management_center(app.clone())?;
     app.emit("navigate-task", ()).map_err(|e| e.to_string())
@@ -648,6 +647,7 @@ fn toggle_all_note_windows(app: &AppHandle) {
     }
 }
 
+#[tauri::command]
 fn show_management_center(app: AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("manager").ok_or("Management window is not available")?;
     window.show().map_err(|e| e.to_string())?;
