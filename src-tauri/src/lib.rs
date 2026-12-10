@@ -401,13 +401,18 @@ fn list_deleted_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>
 #[tauri::command]
 fn restore_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
     let now = now_unix();
-    let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let changed = connection.execute(
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
         "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
         params![now, id],
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Deleted task not found".to_string()); }
-    Ok(())
+    tx.execute(
+        "UPDATE reminders SET is_enabled = 1, updated_at = ?1 WHERE task_id = ?2 AND next_fire_at IS NOT NULL AND next_fire_at > ?1 AND (SELECT status FROM tasks WHERE id = ?2) IN ('todo', 'in_progress')",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
