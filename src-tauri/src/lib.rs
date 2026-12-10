@@ -34,14 +34,8 @@ fn create_note_window(
 ) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{id}");
-    if let Some(existing) = app.get_webview_window(&label) {
-        existing.show().map_err(|e| e.to_string())?;
-        existing.set_focus().map_err(|e| e.to_string())?;
-        return Ok(label);
-    }
-
     let now = now_unix();
-    {
+    let (x, y, width, height, always_on_top) = {
         let connection = db.0.lock().map_err(|e| e.to_string())?;
         connection.execute(
             "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
@@ -55,24 +49,44 @@ fn create_note_window(
             "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
             params![now, id],
         ).map_err(|e| e.to_string())?;
+        connection.query_row(
+            "SELECT x, y, width, height, always_on_top FROM note_windows WHERE note_id = ?1",
+            params![id],
+            |row| Ok((
+                row.get::<_, Option<f64>>(0)?,
+                row.get::<_, Option<f64>>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, bool>(4)?,
+            )),
+        ).map_err(|e| e.to_string())?
+    };
+
+    if let Some(existing) = app.get_webview_window(&label) {
+        existing.show().map_err(|e| e.to_string())?;
+        existing.set_focus().map_err(|e| e.to_string())?;
+        return Ok(label);
     }
 
-    WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         &app,
         &label,
         WebviewUrl::App(format!("index.html?surface=note&id={id}").into()),
     )
     .title("Tick Note")
-    .inner_size(360.0, 300.0)
+    .inner_size(width, height)
     .min_inner_size(260.0, 180.0)
     .decorations(false)
     .transparent(true)
-    .always_on_top(true)
+    .always_on_top(always_on_top)
     .skip_taskbar(true)
     .resizable(true)
-    .visible(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    .visible(true);
+    let builder = match (x, y) {
+        (Some(x), Some(y)) => builder.position(x, y),
+        _ => builder,
+    };
+    builder.build().map_err(|e| e.to_string())?;
 
     Ok(label)
 }
@@ -141,6 +155,46 @@ fn list_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String
         notes.push(row.map_err(|e| e.to_string())?);
     }
     Ok(notes)
+}
+
+#[derive(Serialize)]
+struct NoteWindowState {
+    always_on_top: bool,
+    display_mode: String,
+}
+
+#[tauri::command]
+fn get_note_window_state(
+    db: State<'_, storage::DbState>,
+    id: String,
+) -> Result<NoteWindowState, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.query_row(
+        "SELECT always_on_top, display_mode FROM note_windows WHERE note_id = ?1",
+        params![id],
+        |row| Ok(NoteWindowState {
+            always_on_top: row.get(0)?,
+            display_mode: row.get(1)?,
+        }),
+    ).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_note_display_mode(
+    db: State<'_, storage::DbState>,
+    id: String,
+    display_mode: String,
+) -> Result<(), String> {
+    if !["normal", "compact"].contains(&display_mode.as_str()) {
+        return Err("Unsupported note display mode".to_string());
+    }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute(
+        "UPDATE note_windows SET display_mode = ?1, updated_at = ?2 WHERE note_id = ?3",
+        params![display_mode, now_unix(), id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Note window not found".to_string()); }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -801,6 +855,8 @@ pub fn run() {
             save_note,
             update_note_appearance,
             list_notes,
+            get_note_window_state,
+            set_note_display_mode,
             create_task,
             get_task,
             list_note_tasks,
