@@ -263,6 +263,46 @@ fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, S
 }
 
 #[tauri::command]
+fn update_task_details(
+    db: State<'_, storage::DbState>, id: String, title: String, description: String,
+    status: String, priority: i64, category_id: Option<String>, due_at: Option<i64>,
+) -> Result<(), String> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 240 {
+        return Err("Task title must contain 1 to 240 characters".to_string());
+    }
+    if !["todo", "in_progress", "completed", "cancelled"].contains(&status.as_str()) {
+        return Err("Unsupported task status".to_string());
+    }
+    let now = now_unix();
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
+        "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, category_id = ?5, due_at = ?6, completed_at = CASE WHEN ?3 = 'completed' THEN COALESCE(completed_at, ?7) ELSE NULL END, updated_at = ?7 WHERE id = ?8 AND deleted_at IS NULL",
+        params![title, description, status, priority.clamp(1, 4), category_id, due_at, now, id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Task not found".to_string()); }
+    if let Some(due) = due_at {
+        tx.execute(
+            "UPDATE reminders SET trigger_at = ?1, next_fire_at = CASE WHEN is_enabled = 1 THEN ?1 - COALESCE(lead_minutes, 0) * 60 ELSE next_fire_at END, updated_at = ?2 WHERE task_id = ?3",
+            params![due, now, id],
+        ).map_err(|e| e.to_string())?;
+    } else {
+        tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
+            .map_err(|e| e.to_string())?;
+    }
+    if status == "completed" || status == "cancelled" {
+        tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'details_updated', ?3, ?4)",
+        params![uuid::Uuid::new_v4().to_string(), id, now, serde_json::json!({"status": status, "priority": priority, "due_at": due_at}).to_string()],
+    ).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_note_tasks(db: State<'_, storage::DbState>, note_id: String) -> Result<Vec<TaskRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
@@ -887,6 +927,7 @@ pub fn run() {
             delete_category,
             list_tasks,
             update_task_status,
+            update_task_details,
             open_task_from_reminder,
             close_current_window,
             get_dashboard_stats,
