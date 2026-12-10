@@ -466,6 +466,115 @@ fn delete_category(db: State<'_, storage::DbState>, id: String) -> Result<(), St
     Ok(())
 }
 
+
+
+#[derive(Serialize)]
+struct TagRecord {
+    id: String,
+    name: String,
+    color: String,
+}
+
+#[derive(Serialize)]
+struct TaskTagLinkRecord {
+    task_id: String,
+    id: String,
+    name: String,
+    color: String,
+}
+
+#[tauri::command]
+fn list_tags(db: State<'_, storage::DbState>) -> Result<Vec<TagRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare("SELECT id, name, color FROM tags ORDER BY name COLLATE NOCASE")
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(TagRecord {
+        id: row.get(0)?, name: row.get(1)?, color: row.get(2)?,
+    })).map_err(|e| e.to_string())?;
+    let mut tags = Vec::new();
+    for row in rows { tags.push(row.map_err(|e| e.to_string())?); }
+    Ok(tags)
+}
+
+#[tauri::command]
+fn create_tag(db: State<'_, storage::DbState>, name: String, color: Option<String>) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err("标签名称必须为 1 到 40 个字符".to_string());
+    }
+    let color = color.unwrap_or_else(|| "#9a8bc2".to_string());
+    if color.len() != 7 || !color.starts_with('#') || !color[1..].chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("标签颜色必须是有效的十六进制颜色值".to_string());
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    connection.execute("INSERT INTO tags (id, name, color) VALUES (?1, ?2, ?3)", params![id, name, color])
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn rename_tag(db: State<'_, storage::DbState>, id: String, name: String) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 40 {
+        return Err("标签名称必须为 1 到 40 个字符".to_string());
+    }
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute("UPDATE tags SET name = ?1 WHERE id = ?2", params![name, id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Tag not found".to_string()); }
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_tag(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let changed = connection.execute("DELETE FROM tags WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Tag not found".to_string()); }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_task_tag_links(db: State<'_, storage::DbState>) -> Result<Vec<TaskTagLinkRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT tt.task_id, t.id, t.name, t.color FROM task_tags tt JOIN tags t ON t.id = tt.tag_id JOIN tasks task ON task.id = tt.task_id WHERE task.deleted_at IS NULL AND task.archived_at IS NULL ORDER BY t.name COLLATE NOCASE"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(TaskTagLinkRecord {
+        task_id: row.get(0)?, id: row.get(1)?, name: row.get(2)?, color: row.get(3)?,
+    })).map_err(|e| e.to_string())?;
+    let mut links = Vec::new();
+    for row in rows { links.push(row.map_err(|e| e.to_string())?); }
+    Ok(links)
+}
+
+#[tauri::command]
+fn set_task_tags(
+    db: State<'_, storage::DbState>,
+    task_id: String,
+    tag_ids: Vec<String>,
+) -> Result<(), String> {
+    if tag_ids.len() > 20 { return Err("每个任务最多关联 20 个标签".to_string()); }
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND deleted_at IS NULL)",
+        params![task_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !exists { return Err("Task not found".to_string()); }
+    tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![task_id])
+        .map_err(|e| e.to_string())?;
+    let mut inserted: Vec<String> = Vec::new();
+    for tag_id in tag_ids {
+        if inserted.contains(&tag_id) { continue; }
+        tx.execute("INSERT INTO task_tags (task_id, tag_id) VALUES (?1, ?2)", params![task_id, tag_id])
+            .map_err(|e| e.to_string())?;
+        inserted.push(tag_id);
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
 #[derive(Serialize)]
 struct DashboardStats {
     total: i64,
@@ -1025,6 +1134,12 @@ pub fn run() {
             list_categories,
             create_category,
             delete_category,
+            list_tags,
+            create_tag,
+            rename_tag,
+            delete_tag,
+            list_task_tag_links,
+            set_task_tags,
             list_tasks,
             update_task_status,
             update_task_details,
