@@ -15,11 +15,14 @@ const saved = ref(true);
 const pinned = ref(true);
 const compact = ref(false);
 const activeNav = ref("overview");
-type TaskItem = {id:string;title:string;description:string;status:string;priority:number;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
+type TaskItem = {id:string;title:string;description:string;status:string;priority:number;category_id:string|null;due_at:number|null;completed_at:number|null;created_at:number;updated_at:number};
 const tasks = ref<TaskItem[]>([]);
 const newTaskTitle = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
+const newTaskCategory = ref("");
+const categories = ref<Array<{id:string;name:string;color:string;sort_order:number}>>([]);
+const newCategoryName = ref("");
 const reminderNotice = ref("");
 const reminderTaskTitle = ref("正在加载任务…");
 const dashboardStats = ref({total:0,pending:0,due_soon:0,overdue:0,completed_this_week:0});
@@ -71,6 +74,21 @@ async function loadTasks() {
   try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
   catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
 }
+async function loadCategories() {
+  try { categories.value = await invoke("list_categories"); }
+  catch (error) { console.warn("Categories are available in the Tauri desktop runtime", error); }
+}
+async function createCategory() {
+  const name = newCategoryName.value.trim();
+  if (!name) return;
+  try { await invoke("create_category", { name, color: "#7895cf" }); newCategoryName.value = ""; await loadCategories(); }
+  catch (error) { backupStatus.value = "分类创建失败：" + String(error); }
+}
+async function deleteCategory(id: string) {
+  if (!window.confirm("删除分类不会删除任务，相关任务将变为未分类。确定删除吗？")) return;
+  try { await invoke("delete_category", { id }); await loadCategories(); await loadTasks(); }
+  catch (error) { backupStatus.value = "分类删除失败：" + String(error); }
+}
 async function loadDashboardStats() {
   try { dashboardStats.value = await invoke("get_dashboard_stats"); }
   catch (error) { console.warn("Dashboard metrics are available in the Tauri desktop runtime", error); }
@@ -115,6 +133,7 @@ async function createTask() {
     newTaskTitle.value = "";
     newTaskDue.value = "";
     newTaskLead.value = 0;
+    newTaskCategory.value = "";
     await loadTasks();
     await loadDashboardStats();
   } catch (error) { console.error("Unable to create task or reminder", error); }
@@ -154,6 +173,7 @@ onMounted(async () => {
   if (!isNoteWindow && !isReminderWindow) {
     await loadNotes();
     await loadTasks();
+    await loadCategories();
     await loadDashboardStats();
     await loadSettings();
     try {
@@ -208,9 +228,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
         <button :class="{active:activeNav==='analytics'}" @click="activeNav='analytics'"><span>⌁</span> 统计分析</button>
       </nav>
       <div class="nav-label category-label">分类</div>
-      <div class="category-item"><i class="dot blue"></i> 工作项目</div>
-      <div class="category-item"><i class="dot green"></i> 个人生活</div>
-      <div class="category-item"><i class="dot purple"></i> 学习计划</div>
+      <div v-for="category in categories" :key="category.id" class="category-item"><i class="dot" :style="{background:category.color}"></i> {{category.name}}</div>
       <div class="sidebar-bottom"><span class="avatar">TN</span><div><strong>本地工作区</strong><small>数据保存在此设备</small></div><button class="icon-button" @click="activeNav='settings'">⚙</button></div>
     </aside>
     <section class="workspace">
@@ -242,7 +260,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
         </template>
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div></div>
-          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><button class="primary-button" type="submit">添加任务</button></form>
+          <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
           <article class="panel task-list-panel"><div class="panel-heading"><div><h2>全部任务</h2><p>{{tasks.length}} 项任务 · {{completed}} 项已完成</p></div></div>
             <div v-if="tasks.length"><label v-for="task in tasks" :key="task.id" class="task-row" :class="{selected: selectedTaskId===task.id}"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><span class="priority-pill">P{{task.priority}}</span><time>{{formatDue(task.due_at)}}</time></label></div>
             <div v-else class="empty-tasks">还没有任务，先添加一件要做的事吧。</div>
@@ -252,6 +270,7 @@ onBeforeUnmount(() => { if (saveTimer !== undefined) window.clearTimeout(saveTim
           <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
           <div class="settings-layout">
             <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
+            <article class="panel settings-card"><h2>分类管理</h2><form class="category-create-form" @submit.prevent="createCategory"><input v-model="newCategoryName" maxlength="60" placeholder="输入新分类名称…"/><button class="secondary-button" type="submit">添加分类</button></form><div v-for="category in categories" :key="category.id" class="category-manage-row"><span><i class="dot" :style="{background:category.color}"></i>{{category.name}}</span><button @click="deleteCategory(category.id)">删除</button></div></article>
             <article class="panel settings-card"><h2>数据备份与恢复</h2><p class="settings-description">数据仅保存在本机。建议定期导出备份，并将备份文件保存到安全位置。</p><div class="backup-actions"><button class="primary-button" @click="exportBackup">导出数据库备份</button><button class="secondary-button" @click="importBackup">从备份恢复</button></div><div v-if="backupStatus" class="backup-status">{{backupStatus}}</div></article>
             <article class="panel settings-card"><h2>关于 Tick Note</h2><div class="setting-row"><div><strong>版本</strong><small>0.1.0 · Windows 桌面版</small></div><span class="setting-fixed">本地优先</span></div></article>
           </div>
