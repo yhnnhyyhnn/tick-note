@@ -468,17 +468,16 @@ fn get_autostart_enabled() -> Result<bool, String> { Ok(false) }
 #[cfg(windows)]
 #[tauri::command]
 fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-    use winreg::{enums::{HKEY_CURRENT_USER, KEY_WRITE}, RegKey};
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let current_user = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = current_user.create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run").map_err(|e| e.to_string())?;
     if enabled {
         let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-        let command = format!("\\\"{}\\\" --background", executable.display());
+        let command = format!("\"{}\" --background", executable.display());
         key.set_value("Tick Note", &command).map_err(|e| e.to_string())?;
     } else {
         let _ = key.delete_value("Tick Note");
     }
-    let _ = KEY_WRITE;
     Ok(())
 }
 
@@ -628,6 +627,11 @@ pub fn run() {
                 .build(app)?;
 
             restore_note_windows(app.handle());
+            if std::env::args().any(|arg| arg == "--background") {
+                if let Some(manager) = app.get_webview_window("manager") {
+                    let _ = manager.hide();
+                }
+            }
             start_reminder_scheduler(app.handle().clone());
             Ok(())
         })
