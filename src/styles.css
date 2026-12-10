@@ -36,3 +36,52 @@
 .note-checklist{border-top:1px solid #00000012;padding-top:10px;margin-top:8px;display:flex;flex-direction:column;gap:7px}.checklist-heading{display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#68758b}.checklist-heading span{font-size:9px;color:#9ba5b5}.checklist-row{display:flex;align-items:center;gap:8px;font-size:10px;color:inherit}.checklist-row input{accent-color:#6c8bc8}.checklist-row .done{text-decoration:line-through;opacity:.55}.checklist-add{display:flex;gap:5px;margin-top:2px}.checklist-add input{min-width:0;flex:1;background:#ffffff55;border:1px solid #00000012;border-radius:6px;padding:6px 8px;font-size:10px;color:inherit;outline:none}.checklist-add button{width:26px;border-radius:6px;background:#ffffff88;color:#6f83ad;font-size:14px}
 
 .note-content{min-height:0;flex:1;display:flex;flex-direction:column;overflow:auto}.note-editor{min-height:72px;flex:1}
+
+
+/* Task editing workflow */
+.task-open-button {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.task-edit-button { margin-left: auto; }
+.task-edit-panel {
+  display: grid;
+  gap: 12px;
+  margin-top: 18px;
+  padding: 20px;
+  border: 1px solid var(--line, #e7e9ee);
+  border-radius: 16px;
+  background: var(--surface-soft, #fafbfc);
+}
+.task-edit-panel > input,
+.task-edit-panel > textarea,
+.task-edit-fields > input,
+.task-edit-fields > select {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 11px 12px;
+  border: 1px solid var(--line, #e7e9ee);
+  border-radius: 10px;
+  background: white;
+  color: inherit;
+  font: inherit;
+}
+.task-edit-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.task-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.task-edit-error { margin: 0; color: #c44b4b; font-size: 13px; }
+@media (max-width: 720px) {
+  .task-edit-fields { grid-template-columns: minmax(0, 1fr); }
+}
