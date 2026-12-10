@@ -99,9 +99,8 @@ async function saveTaskEdit() {
     await invoke("update_task_details", {
       id: editingTaskId.value, title: cleanTitle, description: editTaskDescription.value,
       status: editTaskStatus.value, priority: editTaskPriority.value,
-      categoryId: editTaskCategory.value || null, dueAt
+      categoryId: editTaskCategory.value || null, dueAt, tagIds: editTaskTagIds.value
     });
-    await invoke("set_task_tags", { taskId: editingTaskId.value, tagIds: editTaskTagIds.value });
     editingTaskId.value = "";
     taskEditError.value = "";
     await Promise.all([loadTasks(), loadTaskTagLinks(), loadDashboardStats()]);
@@ -327,6 +326,7 @@ async function deleteTag(id: string) {
   if (!window.confirm("删除标签只会解除任务与该标签的关联，不会删除任务。确定继续吗？")) return;
   try {
     await invoke("delete_tag", { id });
+    editTaskTagIds.value = editTaskTagIds.value.filter(tagId => tagId !== id);
     await Promise.all([loadTags(), loadTaskTagLinks()]);
   } catch (error) { backupStatus.value = "标签删除失败：" + String(error); }
 }
