@@ -2910,23 +2910,17 @@ mod archived_reminder_scheduler_tests {
             "UPDATE tasks SET archived_at = NULL, updated_at = 201 WHERE id = 'archived-task'",
             [],
         ).unwrap();
-        let due_reminders_after_restore: i64 = connection.query_row(
-            &due_query.replace(
-                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)",
-                "SELECT COUNT(*)",
-            ),
-            params![202],
-            |row| row.get(0),
-        ).unwrap();
-        let ready_tasks_after_restore: i64 = connection.query_row(
-            &ready_query.replace(
-                "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count",
-                "SELECT COUNT(*)",
-            ),
-            params![202],
-            |row| row.get(0),
-        ).unwrap();
-        assert_eq!(due_reminders_after_restore, 2);
-        assert_eq!(ready_tasks_after_restore, 2);
+        let due_reminders_after_restore: Vec<String> = {
+            let mut statement = connection.prepare(&due_query).unwrap();
+            statement.query_map(params![202], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        let ready_tasks_after_restore: Vec<String> = {
+            let mut statement = connection.prepare(&ready_query).unwrap();
+            statement.query_map(params![202], |row| row.get(2)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        assert_eq!(due_reminders_after_restore.len(), 2);
+        assert_eq!(ready_tasks_after_restore.len(), 2);
     }
 }
