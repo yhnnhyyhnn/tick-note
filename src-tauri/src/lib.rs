@@ -1793,9 +1793,21 @@ fn start_reminder_scheduler(app: AppHandle) {
                 log_app_diagnostic(&app, "reminder-scheduler", "Could not lock database for final reminder delivery check");
                 (false, true)
             };
-            let _ = app.emit("reminder-delivery-status", notice.clone());
+            if let Err(error) = app.emit("reminder-delivery-status", notice.clone()) {
+                log_app_diagnostic(
+                    &app,
+                    "reminder-ui-event",
+                    &format!("Could not emit delivery status for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
+                );
+            }
             if !suppressed && delivered && notice.attempt_count == 1 {
-                let _ = app.emit("reminder-fired", notice.clone());
+                if let Err(error) = app.emit("reminder-fired", notice.clone()) {
+                    log_app_diagnostic(
+                        &app,
+                        "reminder-ui-event",
+                        &format!("Could not emit fired event for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
+                    );
+                }
                 show_reminder_popup(&app, &notice);
             }
         }
@@ -1838,11 +1850,23 @@ fn close_current_window(window: tauri::WebviewWindow) -> Result<(), String> {
 fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
     let label = format!("reminder-{}-{}", notice.reminder_id, notice.execution_id);
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        if let Err(error) = existing.show() {
+            log_app_diagnostic(
+                app,
+                "reminder-popup",
+                &format!("Could not show popup for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
+            );
+        }
+        if let Err(error) = existing.set_focus() {
+            log_app_diagnostic(
+                app,
+                "reminder-popup",
+                &format!("Could not focus popup for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
+            );
+        }
         return;
     }
-    let _ = WebviewWindowBuilder::new(
+    if let Err(error) = WebviewWindowBuilder::new(
         app,
         &label,
         WebviewUrl::App(format!("index.html?surface=reminder&id={}&execution_id={}", notice.task_id, notice.execution_id).into()),
@@ -1856,7 +1880,16 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
     .skip_taskbar(true)
     .resizable(false)
     .visible(true)
-    .build();
+    .build() {
+        log_app_diagnostic(
+            app,
+            "reminder-popup",
+            &format!(
+                "Could not build popup for reminder {} execution {} task {}: {error}",
+                notice.reminder_id, notice.execution_id, notice.task_id,
+            ),
+        );
+    }
 }
 
 #[cfg(windows)]
