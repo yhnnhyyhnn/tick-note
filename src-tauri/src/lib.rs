@@ -1360,18 +1360,50 @@ fn next_reminder_retry_at(attempts_made: i64, now: i64) -> Option<i64> {
     reminder_retry_delay_seconds(attempts_made).map(|delay| now.saturating_add(delay))
 }
 
+fn reminder_task_eligibility_predicate(table_alias: &str) -> String {
+    format!(
+        "{table_alias}.status IN ('todo', 'in_progress') AND {table_alias}.deleted_at IS NULL AND {table_alias}.archived_at IS NULL"
+    )
+}
+
+fn due_reminder_query() -> String {
+    format!(
+        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)
+         FROM reminders r JOIN tasks t ON t.id = r.task_id
+         WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
+           AND {}",
+        reminder_task_eligibility_predicate("t"),
+    )
+}
+
+fn ready_reminder_query() -> String {
+    format!(
+        "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count
+         FROM reminder_executions e
+         JOIN reminder_delivery_state s ON s.execution_id = e.id
+         JOIN reminders r ON r.id = e.reminder_id
+         JOIN tasks t ON t.id = r.task_id
+         LEFT JOIN reminder_snoozes snooze ON snooze.snoozed_execution_id = e.id
+         WHERE e.delivery_status = 'pending' AND s.attempt_count < 3
+           AND s.next_attempt_at IS NOT NULL AND s.next_attempt_at <= ?1
+           AND {}
+           AND (snooze.id IS NULL OR (
+               snooze.status = 'pending'
+               AND (r.is_enabled = 1 OR r.recurrence_rule IS NULL)
+           ))
+         ORDER BY s.next_attempt_at LIMIT 100",
+        reminder_task_eligibility_predicate("t"),
+    )
+}
+
 fn start_reminder_scheduler(app: AppHandle) {
     std::thread::spawn(move || loop {
         let state = app.state::<storage::DbState>();
         let due_notices = if let Ok(mut connection) = state.0.lock() {
             let now = now_unix();
             let mut notices = Vec::new();
-            let due_items = match connection.prepare(
-                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)
-                 FROM reminders r JOIN tasks t ON t.id = r.task_id
-                 WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
-                   AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL"
-            ) {
+            let due_query = due_reminder_query();
+            let due_items = match connection.prepare(&due_query) {
                 Ok(mut statement) => statement.query_map(params![now], |row| Ok((
                     row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
@@ -1415,22 +1447,8 @@ fn start_reminder_scheduler(app: AppHandle) {
                     }
                 }
 
-                let ready = match tx.prepare(
-                    "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count
-                     FROM reminder_executions e
-                     JOIN reminder_delivery_state s ON s.execution_id = e.id
-                     JOIN reminders r ON r.id = e.reminder_id
-                     JOIN tasks t ON t.id = r.task_id
-                     LEFT JOIN reminder_snoozes snooze ON snooze.snoozed_execution_id = e.id
-                     WHERE e.delivery_status = 'pending' AND s.attempt_count < 3
-                       AND s.next_attempt_at IS NOT NULL AND s.next_attempt_at <= ?1
-                       AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL
-                       AND (snooze.id IS NULL OR (
-                           snooze.status = 'pending'
-                           AND (r.is_enabled = 1 OR r.recurrence_rule IS NULL)
-                       ))
-                     ORDER BY s.next_attempt_at LIMIT 100"
-                ) {
+                let ready_query = ready_reminder_query();
+                let ready = match tx.prepare(&ready_query) {
                     Ok(mut statement) => statement.query_map(params![now], |row| Ok((
                         row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?, row.get::<_, String>(3)?,
@@ -1516,17 +1534,11 @@ fn task_can_receive_reminder_navigation(
     connection: &rusqlite::Connection,
     task_id: &str,
 ) -> rusqlite::Result<bool> {
-    connection.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM tasks
-            WHERE id = ?1
-              AND status IN ('todo', 'in_progress')
-              AND deleted_at IS NULL
-              AND archived_at IS NULL
-        )",
-        params![task_id],
-        |row| row.get(0),
-    )
+    let query = format!(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND {})",
+        reminder_task_eligibility_predicate("tasks"),
+    );
+    connection.query_row(&query, params![task_id], |row| row.get(0))
 }
 
 #[tauri::command]
