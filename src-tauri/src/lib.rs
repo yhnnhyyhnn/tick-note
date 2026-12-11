@@ -1790,16 +1790,9 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         persist_note_window(window);
-                        if let Some(note_id) = window.label().strip_prefix("note-") {
-                            let state = window.state::<storage::DbState>();
-                            if let Ok(connection) = state.0.lock() {
-                                let _ = connection.execute(
-                                    "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
-                                    params![now_unix(), note_id],
-                                );
-                            };
-                        }
-                        let _ = window.hide();
+                        // Native close (for example Alt+F4) must use the same awaited
+                        // save path as the note toolbar and tray bulk-hide action.
+                        let _ = window.emit("request-hide-note-window", ());
                     }
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) => persist_note_window(window),
                     _ => {}
