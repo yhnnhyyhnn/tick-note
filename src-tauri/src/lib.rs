@@ -673,6 +673,35 @@ fn skip_pending_task_reminder_deliveries(
     Ok(())
 }
 
+fn skip_pending_reminder_deliveries(
+    tx: &rusqlite::Transaction<'_>,
+    reminder_id: &str,
+    now: i64,
+    error_code: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = ?1
+         WHERE delivery_status = 'pending' AND reminder_id = ?2",
+        params![error_code, reminder_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1
+         WHERE execution_id IN (
+             SELECT id FROM reminder_executions
+             WHERE reminder_id = ?2 AND delivery_status = 'skipped' AND error_code = ?3
+         )",
+        params![now, reminder_id, error_code],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_snoozes SET status = 'cancelled'
+         WHERE status = 'pending' AND snoozed_execution_id IN (
+             SELECT id FROM reminder_executions WHERE reminder_id = ?1
+         )",
+        params![reminder_id],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn deactivate_task_reminders(
     tx: &rusqlite::Transaction<'_>,
     task_id: &str,
@@ -1208,10 +1237,7 @@ fn set_reminder_enabled(
         params![enabled, now, id],
     ).map_err(|e| e.to_string())?;
     if !enabled {
-        tx.execute(
-            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT id FROM reminder_executions WHERE reminder_id = ?1)",
-            params![id],
-        ).map_err(|e| e.to_string())?;
+        skip_pending_reminder_deliveries(&tx, &id, now, "reminder_paused")?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Reminder not found".to_string()); }
@@ -1253,10 +1279,7 @@ fn update_reminder_schedule(
         "UPDATE reminders SET trigger_at = ?1, lead_minutes = ?2, recurrence_rule = ?3, next_fire_at = ?4, updated_at = ?5 WHERE id = ?6",
         params![due_at, lead, recurrence_rule, next_fire_at, now, id],
     ).map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT id FROM reminder_executions WHERE reminder_id = ?1)",
-        params![id],
-    ).map_err(|e| e.to_string())?;
+    skip_pending_reminder_deliveries(&tx, &id, now, "reminder_rescheduled")?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -3235,6 +3258,82 @@ mod inactive_task_reminder_delivery_tests {
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).unwrap();
         assert_eq!(state, ("skipped".to_string(), true));
+    }
+}
+
+
+
+#[cfg(test)]
+mod reminder_pause_reschedule_delivery_tests {
+    use super::skip_pending_reminder_deliveries;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn add_reminder_with_pending_delivery(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+        reminder_id: &str,
+    ) {
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, 'at_time', 500, 1, 500, 1, 1)",
+            params![reminder_id, task_id],
+        ).unwrap();
+        let execution_id = format!("execution-{reminder_id}");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, '500', 500, 500, 'pending')",
+            params![execution_id, reminder_id],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 1, 500, 1)",
+            params![execution_id],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at) VALUES (?1, ?2, ?2, 600, 'pending', 1)",
+            params![format!("snooze-{reminder_id}"), execution_id],
+        ).unwrap();
+    }
+
+    #[test]
+    fn pausing_or_rescheduling_only_cancels_the_selected_reminders_pending_delivery() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('shared-task', 'Shared task', 'todo', 1, 1)",
+            [],
+        ).unwrap();
+        add_reminder_with_pending_delivery(&connection, "shared-task", "reminder-a");
+        add_reminder_with_pending_delivery(&connection, "shared-task", "reminder-b");
+
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            skip_pending_reminder_deliveries(&tx, "reminder-a", 200, "reminder_paused").unwrap();
+            tx.commit().unwrap();
+        }
+        let a: (String, Option<i64>, String) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at, z.status FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id JOIN reminder_snoozes z ON z.snoozed_execution_id = e.id WHERE e.reminder_id = 'reminder-a'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(a, ("skipped".to_string(), None, "cancelled".to_string()));
+
+        let b: (String, Option<i64>, String) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at, z.status FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id JOIN reminder_snoozes z ON z.snoozed_execution_id = e.id WHERE e.reminder_id = 'reminder-b'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(b, ("pending".to_string(), Some(500), "pending".to_string()));
+
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            skip_pending_reminder_deliveries(&tx, "reminder-b", 300, "reminder_rescheduled").unwrap();
+            tx.commit().unwrap();
+        }
+        let b_after_reschedule: (String, Option<i64>, String) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at, z.status FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id JOIN reminder_snoozes z ON z.snoozed_execution_id = e.id WHERE e.reminder_id = 'reminder-b'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(b_after_reschedule, ("skipped".to_string(), None, "cancelled".to_string()));
     }
 }
 

@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Cancel already-queued notification retries and snoozes when a reminder is paused or rescheduled, without affecting other reminders on the same task.
+
+### Fixed
 - Cancel pending reminder executions and snoozes when tasks are completed or cancelled, and recheck queued notices before native delivery to prevent stale notifications after task state changes.
 
 ### Fixed
