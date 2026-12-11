@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Keep tray bulk-show visibility consistent with SQLite: only persist visible state after native show succeeds, and roll back to hidden if persistence fails.
+
+### Fixed
 - Preserve the last valid note-window geometry when native geometry reads or SQLite persistence fail; reject invalid snapshots and report persistence errors.
 
 ### Fixed
