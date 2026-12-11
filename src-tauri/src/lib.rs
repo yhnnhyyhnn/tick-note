@@ -2852,3 +2852,81 @@ mod note_window_monitor_restore_tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod archived_reminder_scheduler_tests {
+    use super::{due_reminder_query, ready_reminder_query};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn archived_tasks_are_excluded_from_due_and_pending_reminders_until_restored() {
+        let connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('active-task', 'Active', 'todo', 1, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at, archived_at) VALUES ('archived-task', 'Archived', 'todo', 1, 1, 50)",
+            [],
+        ).unwrap();
+
+        for (reminder_id, task_id, execution_id) in [
+            ("active-reminder", "active-task", "active-execution"),
+            ("archived-reminder", "archived-task", "archived-execution"),
+        ] {
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, 'at_time', 100, 1, 100, 1, 1)",
+                params![reminder_id, task_id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, '100', 100, 100, 'pending')",
+                params![execution_id, reminder_id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 0, 100, 100)",
+                params![execution_id],
+            ).unwrap();
+        }
+
+        let due_query = due_reminder_query();
+        let due_reminders: Vec<String> = {
+            let mut statement = connection.prepare(&due_query).unwrap();
+            statement.query_map(params![200], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        let ready_query = ready_reminder_query();
+        let ready_tasks: Vec<String> = {
+            let mut statement = connection.prepare(&ready_query).unwrap();
+            statement.query_map(params![200], |row| row.get(2)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        assert_eq!(due_reminders, vec!["active-reminder"]);
+        assert_eq!(ready_tasks, vec!["active-task"]);
+
+        connection.execute(
+            "UPDATE tasks SET archived_at = NULL, updated_at = 201 WHERE id = 'archived-task'",
+            [],
+        ).unwrap();
+        let due_reminders_after_restore: i64 = connection.query_row(
+            &due_query.replace(
+                "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)",
+                "SELECT COUNT(*)",
+            ),
+            params![202],
+            |row| row.get(0),
+        ).unwrap();
+        let ready_tasks_after_restore: i64 = connection.query_row(
+            &ready_query.replace(
+                "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count",
+                "SELECT COUNT(*)",
+            ),
+            params![202],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(due_reminders_after_restore, 2);
+        assert_eq!(ready_tasks_after_restore, 2);
+    }
+}
