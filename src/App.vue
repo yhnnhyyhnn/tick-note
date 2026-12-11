@@ -941,6 +941,7 @@ onBeforeUnmount(() => {
                   <small v-if="item.lead_minutes">提前 {{item.lead_minutes}} 分钟提醒</small>
                   <small v-if="item.last_delivery_status==='failed'" class="reminder-delivery-error">最近一次提醒投递失败（已尝试 {{item.delivery_attempts || 3}} 次）<span v-if="item.last_delivery_error"> · {{item.last_delivery_error}}</span></small>
                   <small v-else-if="item.last_delivery_status==='pending' && item.delivery_attempts" class="reminder-delivery-pending">提醒投递重试中（第 {{item.delivery_attempts}} 次尝试）</small>
+                  <small v-else-if="item.last_delivery_status==='skipped'" class="reminder-delivery-skipped">上一条待投递提醒已取消</small>
                 </div>
                 <span class="reminder-state" :class="{enabled:item.is_enabled}">{{item.is_enabled?'启用中':'已暂停'}}</span>
                 <button class="text-button" @click="editReminder(item)">编辑</button>
