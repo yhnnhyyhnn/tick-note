@@ -1659,22 +1659,39 @@ fn start_reminder_scheduler(app: AppHandle) {
             // happens either before this check (and suppresses the notice) or after
             // the OS has accepted the notification.
             let (delivered, suppressed) = if let Ok(connection) = state.0.lock() {
-                let eligible = reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id)
-                    .unwrap_or(false);
+                let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
+                    Ok(eligible) => eligible,
+                    Err(error) => {
+                        log_reminder_scheduler_error(
+                            &app,
+                            &format!("Could not recheck eligibility for execution {}: {error}", notice.execution_id),
+                        );
+                        continue;
+                    }
+                };
                 if !eligible {
-                    let _ = connection.execute(
-                        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_inactive'
-                         WHERE id = ?1 AND delivery_status = 'pending'",
-                        params![notice.execution_id],
-                    );
-                    let _ = connection.execute(
-                        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id = ?2",
-                        params![now_unix(), notice.execution_id],
-                    );
-                    let _ = connection.execute(
-                        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE snoozed_execution_id = ?1 AND status = 'pending'",
-                        params![notice.execution_id],
-                    );
+                    for result in [
+                        connection.execute(
+                            "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_inactive'
+                             WHERE id = ?1 AND delivery_status = 'pending'",
+                            params![notice.execution_id],
+                        ),
+                        connection.execute(
+                            "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id = ?2",
+                            params![now_unix(), notice.execution_id],
+                        ),
+                        connection.execute(
+                            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE snoozed_execution_id = ?1 AND status = 'pending'",
+                            params![notice.execution_id],
+                        ),
+                    ] {
+                        if let Err(error) = result {
+                            log_reminder_scheduler_error(
+                                &app,
+                                &format!("Could not persist suppression for execution {}: {error}", notice.execution_id),
+                            );
+                        }
+                    }
                     (false, true)
                 } else {
                     let delivered = app.notification().builder()
@@ -1686,24 +1703,39 @@ fn start_reminder_scheduler(app: AppHandle) {
                         .is_ok();
                     let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
                     let error = if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) };
-                    let _ = connection.execute(
-                        "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
-                        params![status, error, notice.execution_id],
-                    );
-                    let _ = connection.execute(
-                        "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
-                        params![error, now_unix(), notice.execution_id],
-                    );
+                    for result in [
+                        connection.execute(
+                            "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
+                            params![status, error, notice.execution_id],
+                        ),
+                        connection.execute(
+                            "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
+                            params![error, now_unix(), notice.execution_id],
+                        ),
+                    ] {
+                        if let Err(error) = result {
+                            log_reminder_scheduler_error(
+                                &app,
+                                &format!("Could not persist delivery result for execution {}: {error}", notice.execution_id),
+                            );
+                        }
+                    }
                     if delivered || notice.attempt_count >= 3 {
                         let snooze_status = if delivered { "delivered" } else { "failed" };
-                        let _ = connection.execute(
+                        if let Err(error) = connection.execute(
                             "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
                             params![snooze_status, notice.execution_id],
-                        );
+                        ) {
+                            log_reminder_scheduler_error(
+                                &app,
+                                &format!("Could not persist snooze result for execution {}: {error}", notice.execution_id),
+                            );
+                        }
                     }
                     (delivered, false)
                 }
             } else {
+                log_reminder_scheduler_error(&app, "Could not lock database for final reminder delivery check");
                 (false, true)
             };
             let _ = app.emit("reminder-delivery-status", notice.clone());
