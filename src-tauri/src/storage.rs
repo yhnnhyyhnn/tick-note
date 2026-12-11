@@ -260,21 +260,17 @@ mod tests {
         connection.execute_batch(include_str!("../migrations/0003_reminder_snooze.sql")).unwrap();
         connection.execute_batch(include_str!("../migrations/0004_note_categories_tags.sql")).unwrap();
         connection.execute(
-            "INSERT INTO categories (id, name, created_at, updated_at) VALUES ('history-category', 'Historical work', 1, 1)",
-            [],
-        ).unwrap();
-        connection.execute(
-            "INSERT INTO tasks (id, title, status, priority, category_id, due_at, created_at, updated_at) VALUES ('legacy-history-task', 'Legacy task', 'todo', 3, 'history-category', 500, 10, 10)",
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('legacy-history-task', 'Legacy task', 'todo', 500, 10, 10)",
             [],
         ).unwrap();
 
         migrate(&connection).expect("v4 database should migrate to task history");
-        let baseline: (String, String, i64, Option<String>) = connection.query_row(
-            "SELECT event_type, title, priority, category_name FROM task_state_history WHERE task_id = 'legacy-history-task'",
+        let baseline: (String, String, Option<i64>) = connection.query_row(
+            "SELECT event_type, status, due_at FROM task_state_history WHERE task_id = 'legacy-history-task'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        assert_eq!(baseline, ("baseline".to_string(), "Legacy task".to_string(), 3, Some("Historical work".to_string())));
+        assert_eq!(baseline, ("baseline".to_string(), "todo".to_string(), Some(500)));
 
         connection.execute(
             "UPDATE tasks SET status = 'completed', completed_at = 20, updated_at = 20 WHERE id = 'legacy-history-task'",
