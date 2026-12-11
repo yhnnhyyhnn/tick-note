@@ -399,16 +399,21 @@ async function snoozeReminder(delayMinutes: number) {
   }
 }
 async function togglePin() {
-  pinned.value = !pinned.value;
-  try { await invoke("set_current_window_pin", { pinned: pinned.value }); }
-  catch (error) { console.warn("Pin preview only", error); }
+  const nextPinned = !pinned.value;
+  try {
+    await invoke("set_current_window_pin", { pinned: nextPinned });
+    pinned.value = nextPinned;
+  } catch (error) {
+    window.alert(`便签置顶设置保存失败，状态未更改：${String(error)}`);
+  }
 }
 async function toggleCompact() {
-  compact.value = !compact.value;
+  const nextCompact = !compact.value;
   try {
-    await invoke("set_note_display_mode", { id: noteId, displayMode: compact.value ? "compact" : "normal" });
+    await invoke("set_note_display_mode", { id: noteId, displayMode: nextCompact ? "compact" : "normal" });
+    compact.value = nextCompact;
   } catch (error) {
-    console.warn("Unable to persist note display mode", error);
+    window.alert(`便签显示模式保存失败，状态未更改：${String(error)}`);
   }
 }
 async function flushPendingNoteSave(): Promise<boolean> {
