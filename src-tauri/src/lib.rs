@@ -788,9 +788,8 @@ struct HistoricalAnalytics {
     points: Vec<HistoricalAnalyticsPoint>,
 }
 
-#[tauri::command]
-fn get_historical_task_analytics(
-    db: State<'_, storage::DbState>,
+fn query_historical_task_analytics(
+    connection: &rusqlite::Connection,
     days: Vec<HistoricalAnalyticsDay>,
 ) -> Result<HistoricalAnalytics, String> {
     if days.len() > 31 {
@@ -800,7 +799,6 @@ fn get_historical_task_analytics(
         return Err("Analytics day boundaries must be increasing".to_string());
     }
 
-    let connection = db.0.lock().map_err(|error| error.to_string())?;
     let tracking_started_at: i64 = connection.query_row(
         "SELECT CAST(value AS INTEGER) FROM task_history_metadata WHERE key = 'tracking_started_at'",
         [],
@@ -865,6 +863,15 @@ fn get_historical_task_analytics(
     }
 
     Ok(HistoricalAnalytics { tracking_started_at, points })
+}
+
+#[tauri::command]
+fn get_historical_task_analytics(
+    db: State<'_, storage::DbState>,
+    days: Vec<HistoricalAnalyticsDay>,
+) -> Result<HistoricalAnalytics, String> {
+    let connection = db.0.lock().map_err(|error| error.to_string())?;
+    query_historical_task_analytics(&connection, days)
 }
 
 #[derive(Serialize, Clone)]
