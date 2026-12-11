@@ -2152,14 +2152,33 @@ struct BackupRestoreResult {
     warnings: Vec<String>,
 }
 
+fn ensure_note_windows_hidden(
+    visibility_results: impl IntoIterator<Item = Result<bool, String>>,
+) -> Result<(), String> {
+    for visibility in visibility_results {
+        match visibility {
+            Ok(true) => {
+                return Err("恢复备份前，请先隐藏所有桌面便签，避免覆盖尚未保存的内容。".to_string());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                return Err(format!(
+                    "无法确认桌面便签窗口是否全部隐藏，已取消备份恢复：{error}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<BackupRestoreResult, String> {
     let note_windows: Vec<_> = app.webview_windows().into_values()
         .filter(|window| window.label().starts_with("note-"))
         .collect();
-    if note_windows.iter().any(|window| window.is_visible().unwrap_or(false)) {
-        return Err("恢复备份前，请先隐藏所有桌面便签，避免覆盖尚未保存的内容。".to_string());
-    }
+    ensure_note_windows_hidden(
+        note_windows.iter().map(|window| window.is_visible().map_err(|error| error.to_string()))
+    )?;
 
     let path = std::path::PathBuf::from(source_path);
     if !path.is_file() { return Err("Backup file does not exist".to_string()); }
@@ -4671,5 +4690,34 @@ mod note_window_prepare_transaction_tests {
             [],
             |row| row.get(0),
         ).expect("row count should be readable")
+    }
+}
+
+
+#[cfg(test)]
+mod backup_restore_visibility_guard_tests {
+    use super::ensure_note_windows_hidden;
+
+    #[test]
+    fn backup_restore_allows_only_confirmed_hidden_windows() {
+        assert!(ensure_note_windows_hidden([Ok(false), Ok(false)]).is_ok());
+        assert!(ensure_note_windows_hidden(std::iter::empty()).is_ok());
+    }
+
+    #[test]
+    fn backup_restore_rejects_any_visible_window() {
+        let error = ensure_note_windows_hidden([Ok(false), Ok(true), Ok(false)])
+            .expect_err("visible note windows must block restore");
+        assert!(error.contains("请先隐藏所有桌面便签"));
+    }
+
+    #[test]
+    fn backup_restore_aborts_when_visibility_cannot_be_determined() {
+        let error = ensure_note_windows_hidden([
+            Ok(false),
+            Err("native visibility query failed".to_string()),
+        ]).expect_err("visibility query failure must block restore");
+        assert!(error.contains("无法确认桌面便签窗口是否全部隐藏"));
+        assert!(error.contains("native visibility query failed"));
     }
 }
