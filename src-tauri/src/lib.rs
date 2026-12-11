@@ -200,12 +200,13 @@ fn soft_delete_note(
 fn list_deleted_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at FROM notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+        "SELECT n.id, n.title, n.content, n.note_type, n.color_theme, n.opacity, n.font_size, n.created_at, n.updated_at, n.category_id, c.name, c.color FROM notes n LEFT JOIN categories c ON c.id = n.category_id WHERE n.deleted_at IS NOT NULL ORDER BY n.deleted_at DESC"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(NoteRecord {
         id: row.get(0)?, title: row.get(1)?, content: row.get(2)?,
         note_type: row.get(3)?, color_theme: row.get(4)?, opacity: row.get(5)?,
         font_size: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+        category_id: row.get(9)?, category_name: row.get(10)?, category_color: row.get(11)?,
     })).map_err(|e| e.to_string())?;
     let mut notes = Vec::new();
     for row in rows { notes.push(row.map_err(|e| e.to_string())?); }
