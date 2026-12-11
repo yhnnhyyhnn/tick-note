@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Record native note-window position restoration and save-before-hide event delivery failures in the shared app diagnostics log.
 - Record reminder popup show/focus/build and management UI event delivery failures without changing OS notification delivery or retry semantics.
 - Record tray menu, tray click, global shortcut, and notification navigation failures in the shared app diagnostics log instead of silently discarding errors.
 - Distinguish management-center cache refresh errors from database restore failures so a committed restore is never reported as failed.
