@@ -571,12 +571,7 @@ fn update_task_details(
             .map_err(|e| e.to_string())?;
     }
     if status == "completed" || status == "cancelled" {
-        tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
-            .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
-            params![id],
-        ).map_err(|e| e.to_string())?;
+        deactivate_task_reminders(&tx, &id, now, "task_inactive")?;
     }
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'details_updated', ?3, ?4)",
@@ -650,6 +645,52 @@ fn update_task_status(
     tx.commit().map_err(|e| e.to_string())
 }
 
+fn skip_pending_task_reminder_deliveries(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    now: i64,
+    error_code: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = ?1
+         WHERE delivery_status = 'pending'
+           AND reminder_id IN (SELECT id FROM reminders WHERE task_id = ?2)",
+        params![error_code, task_id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1
+         WHERE execution_id IN (
+             SELECT e.id FROM reminder_executions e
+             JOIN reminders r ON r.id = e.reminder_id
+             WHERE r.task_id = ?2 AND e.delivery_status = 'skipped' AND e.error_code = ?3
+         )",
+        params![now, task_id, error_code],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_snoozes SET status = 'cancelled'
+         WHERE status = 'pending' AND snoozed_execution_id IN (
+             SELECT e.id FROM reminder_executions e
+             JOIN reminders r ON r.id = e.reminder_id
+             WHERE r.task_id = ?1
+         )",
+        params![task_id],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn deactivate_task_reminders(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    now: i64,
+    error_code: &str,
+) -> Result<(), String> {
+    tx.execute(
+        "UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2",
+        params![now, task_id],
+    ).map_err(|e| e.to_string())?;
+    skip_pending_task_reminder_deliveries(tx, task_id, now, error_code)
+}
+
 fn soft_delete_task_record(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
@@ -664,18 +705,7 @@ fn soft_delete_task_record(
     // The scheduler excludes deleted tasks. Preserve reminder.is_enabled so a
     // manually paused reminder stays paused when the task is restored.
     // Executions already waiting for delivery must not replay after restoration.
-    tx.execute(
-        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_deleted' WHERE delivery_status = 'pending' AND reminder_id IN (SELECT id FROM reminders WHERE task_id = ?1)",
-        params![id],
-    ).map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?2 AND e.error_code = 'task_deleted')",
-        params![now, id],
-    ).map_err(|e| e.to_string())?;
-    tx.execute(
-        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
-        params![id],
-    ).map_err(|e| e.to_string())?;
+    skip_pending_task_reminder_deliveries(&tx, &id, now, "task_deleted")?;
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'deleted', ?3, '{}')",
         params![uuid::Uuid::new_v4().to_string(), id, now],
@@ -1405,6 +1435,24 @@ fn due_reminder_query() -> String {
     )
 }
 
+fn reminder_notice_is_eligible(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+    execution_id: &str,
+) -> rusqlite::Result<bool> {
+    let query = format!(
+        "SELECT EXISTS(
+            SELECT 1 FROM reminder_executions e
+            JOIN reminders r ON r.id = e.reminder_id
+            JOIN tasks t ON t.id = r.task_id
+            WHERE e.id = ?1 AND r.task_id = ?2 AND e.delivery_status = 'pending'
+              AND {}
+        )",
+        reminder_task_eligibility_predicate("t"),
+    );
+    connection.query_row(&query, params![execution_id, task_id], |row| row.get(0))
+}
+
 fn ready_reminder_query() -> String {
     format!(
         "SELECT e.id, e.reminder_id, r.task_id, t.title, e.scheduled_at, s.attempt_count
@@ -1512,35 +1560,61 @@ fn start_reminder_scheduler(app: AppHandle) {
 
         for notice in due_notices {
             use tauri_plugin_notification::NotificationExt;
-            let delivered = app.notification().builder()
-                .title("Tick Note · 任务提醒")
-                .body(notice.title.clone())
-                .extra("task_id", notice.task_id.clone())
-                .extra("execution_id", notice.execution_id.clone())
-                .show()
-                .is_ok();
             let state = app.state::<storage::DbState>();
-            if let Ok(connection) = state.0.lock() {
-                let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
-                let error = if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) };
-                let _ = connection.execute(
-                    "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
-                    params![status, error, notice.execution_id],
-                );
-                let _ = connection.execute(
-                    "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
-                    params![error, now_unix(), notice.execution_id],
-                );
-                if delivered || notice.attempt_count >= 3 {
-                    let snooze_status = if delivered { "delivered" } else { "failed" };
+            // Keep the database lock from the final eligibility check through the
+            // native notification call. A concurrent completion/cancellation then
+            // happens either before this check (and suppresses the notice) or after
+            // the OS has accepted the notification.
+            let (delivered, suppressed) = if let Ok(connection) = state.0.lock() {
+                let eligible = reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id)
+                    .unwrap_or(false);
+                if !eligible {
                     let _ = connection.execute(
-                        "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
-                        params![snooze_status, notice.execution_id],
+                        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_inactive'
+                         WHERE id = ?1 AND delivery_status = 'pending'",
+                        params![notice.execution_id],
                     );
+                    let _ = connection.execute(
+                        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id = ?2",
+                        params![now_unix(), notice.execution_id],
+                    );
+                    let _ = connection.execute(
+                        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE snoozed_execution_id = ?1 AND status = 'pending'",
+                        params![notice.execution_id],
+                    );
+                    (false, true)
+                } else {
+                    let delivered = app.notification().builder()
+                        .title("Tick Note · 任务提醒")
+                        .body(notice.title.clone())
+                        .extra("task_id", notice.task_id.clone())
+                        .extra("execution_id", notice.execution_id.clone())
+                        .show()
+                        .is_ok();
+                    let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
+                    let error = if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) };
+                    let _ = connection.execute(
+                        "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
+                        params![status, error, notice.execution_id],
+                    );
+                    let _ = connection.execute(
+                        "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
+                        params![error, now_unix(), notice.execution_id],
+                    );
+                    if delivered || notice.attempt_count >= 3 {
+                        let snooze_status = if delivered { "delivered" } else { "failed" };
+                        let _ = connection.execute(
+                            "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
+                            params![snooze_status, notice.execution_id],
+                        );
+                    }
+                    (delivered, false)
                 }
-            }
+            } else {
+                (false, true)
+            };
             let _ = app.emit("reminder-delivery-status", notice.clone());
-            if notice.attempt_count == 1 {
+            if !suppressed && delivered && notice.attempt_count == 1 {
                 let _ = app.emit("reminder-fired", notice.clone());
                 show_reminder_popup(&app, &notice);
             }
@@ -3057,6 +3131,121 @@ mod task_delete_reminder_state_tests {
         };
         assert_eq!(due_after_restore, vec!["future-enabled"]);
         assert!(ready_after_restore.is_empty(), "a pending execution skipped on deletion must not replay after restore");
+    }
+}
+
+
+
+#[cfg(test)]
+mod inactive_task_reminder_delivery_tests {
+    use super::{
+        deactivate_task_reminders, reminder_notice_is_eligible, skip_pending_task_reminder_deliveries,
+    };
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn insert_task_with_pending_reminder(
+        connection: &rusqlite::Connection,
+        task_id: &str,
+        status: &str,
+    ) {
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES (?1, 'Inactive task', ?2, 1, 1)",
+            params![task_id, status],
+        ).unwrap();
+        let reminder_id = format!("reminder-{task_id}");
+        let execution_id = format!("execution-{task_id}");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, 'at_time', 500, 1, 500, 1, 1)",
+            params![reminder_id, task_id],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, '500', 500, 500, 'pending')",
+            params![execution_id, reminder_id],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 1, 500, 1)",
+            params![execution_id],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at) VALUES (?1, ?2, ?1, 600, 'pending', 1)",
+            params![format!("snooze-{task_id}"), execution_id],
+        ).unwrap();
+    }
+
+    #[test]
+    fn completed_and_cancelled_tasks_cannot_replay_pending_deliveries_after_reopen() {
+        for inactive_status in ["completed", "cancelled"] {
+            let mut connection = storage::open(Path::new(":memory:")).unwrap();
+            let task_id = format!("task-{inactive_status}");
+            insert_task_with_pending_reminder(&connection, &task_id, inactive_status);
+
+            {
+                let tx = connection.unchecked_transaction().unwrap();
+                deactivate_task_reminders(&tx, &task_id, 200, "task_inactive").unwrap();
+                tx.commit().unwrap();
+            }
+
+            let execution_id = format!("execution-{task_id}");
+            let state: (String, Option<i64>, bool) = connection.query_row(
+                "SELECT e.delivery_status, s.next_attempt_at, r.is_enabled FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id JOIN reminders r ON r.id = e.reminder_id WHERE e.id = ?1",
+                params![execution_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(state, ("skipped".to_string(), None, false));
+            let snooze_status: String = connection.query_row(
+                "SELECT status FROM reminder_snoozes WHERE id = ?1",
+                params![format!("snooze-{task_id}")],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(snooze_status, "cancelled");
+
+            connection.execute(
+                "UPDATE tasks SET status = 'todo' WHERE id = ?1",
+                params![task_id],
+            ).unwrap();
+            assert!(!reminder_notice_is_eligible(&connection, &task_id, &execution_id).unwrap());
+        }
+    }
+
+    #[test]
+    fn queued_notice_is_rejected_after_task_becomes_inactive() {
+        let connection = storage::open(Path::new(":memory:")).unwrap();
+        insert_task_with_pending_reminder(&connection, "race-task", "todo");
+        assert!(reminder_notice_is_eligible(&connection, "race-task", "execution-race-task").unwrap());
+
+        connection.execute(
+            "UPDATE tasks SET status = 'completed' WHERE id = 'race-task'",
+            [],
+        ).unwrap();
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            deactivate_task_reminders(&tx, "race-task", 200, "task_inactive").unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(!reminder_notice_is_eligible(&connection, "race-task", "execution-race-task").unwrap());
+    }
+
+    #[test]
+    fn deleting_a_task_keeps_its_schedule_preference_but_cancels_pending_delivery() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        insert_task_with_pending_reminder(&connection, "deleted-task", "todo");
+        connection.execute(
+            "UPDATE tasks SET deleted_at = 200 WHERE id = 'deleted-task'",
+            [],
+        ).unwrap();
+        {
+            let tx = connection.unchecked_transaction().unwrap();
+            skip_pending_task_reminder_deliveries(&tx, "deleted-task", 200, "task_deleted").unwrap();
+            tx.commit().unwrap();
+        }
+        let state: (String, bool) = connection.query_row(
+            "SELECT e.delivery_status, r.is_enabled FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE e.id = 'execution-deleted-task'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, ("skipped".to_string(), true));
     }
 }
 
