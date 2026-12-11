@@ -6,7 +6,7 @@
     <CustomAction
       Id="RemoveTickNoteAutostart"
       Directory="System64Folder"
-      ExeCommand='cmd.exe /C reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Tick Note" /f'
+      ExeCommand='reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Tick Note" /f'
       Execute="deferred"
       Impersonate="yes"
       Return="ignore" />
