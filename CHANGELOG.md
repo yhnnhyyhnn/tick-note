@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Improved
+- Explain skipped/cancelled reminder deliveries in the management center instead of leaving the latest delivery state blank.
+
 ### Fixed
 - Cancel already-queued notification retries and snoozes when a reminder is paused or rescheduled, without affecting other reminders on the same task.
 
