@@ -593,10 +593,15 @@ function formatDue(timestamp: number | null) {
 function changeMonth(delta: number) {
   calendarDate.value = new Date(calendarDate.value.getFullYear(), calendarDate.value.getMonth() + delta, 1);
 }
-function selectCalendarTask(id: string) {
-  selectedTaskId.value = id;
+function openTaskEditor(task: TaskItem) {
+  selectedTaskId.value = task.id;
   activeNav.value = "tasks";
   taskView.value = "list";
+  editTask(task);
+}
+function selectCalendarTask(id: string) {
+  const task = tasks.value.find(item => item.id === id);
+  if (task) openTaskEditor(task);
 }
 async function persistNote(): Promise<boolean> {
   try {
@@ -856,7 +861,7 @@ onBeforeUnmount(() => {
               <div class="task-edit-actions"><button type="button" class="secondary-button" @click="cancelTaskEdit">取消</button><button type="submit" class="primary-button">保存修改</button></div>
             </form>
           </article>
-          <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><div class="task-tag-chip-row"><span v-for="tag in tagsForTask(task.id)" :key="tag.id" class="task-tag-chip" :style="{background:tag.color+'22',color:tag.color}">{{tag.name}}</span></div><small>{{formatDue(task.due_at)}}</small><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label></article></section></div>
+          <div v-else class="board-grid"><section v-for="column in boardColumns" :key="column.id" class="board-column"><div class="board-column-heading"><strong>{{column.title}}</strong><span>{{column.items.length}}</span></div><article v-for="task in column.items" :key="task.id" class="board-task" :class="{selected:selectedTaskId===task.id}"><strong>{{task.title}}</strong><div class="task-tag-chip-row"><span v-for="tag in tagsForTask(task.id)" :key="tag.id" class="task-tag-chip" :style="{background:tag.color+'22',color:tag.color}">{{tag.name}}</span></div><small>{{formatDue(task.due_at)}}</small><div class="board-task-actions" style="display:flex;align-items:center;justify-content:space-between;gap:10px"><label><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/> 标记完成</label><button class="text-button task-edit-button" @click="openTaskEditor(task)">编辑</button></div></article></section></div>
         </template>
         <template v-else-if="activeNav==='reminders'">
           <div class="page-heading"><div><div class="date-label">REMINDER MANAGEMENT</div><h1>提醒管理</h1><p>集中查看任务提醒，按需暂停、恢复或删除。</p></div><button class="secondary-button" @click="loadReminders">刷新</button></div>
