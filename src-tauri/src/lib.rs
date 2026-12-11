@@ -2207,6 +2207,7 @@ mod recurrence_calendar_boundary_tests {
 mod notification_activation_tests {
     use super::{task_can_receive_reminder_navigation, task_id_from_notification_extra};
     use crate::storage;
+    use rusqlite::params;
     use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::path::Path;
@@ -2245,8 +2246,6 @@ mod notification_activation_tests {
                 params![id, status],
             ).expect("task should be inserted");
         }
-        connection.execute("UPDATE tasks SET deleted_at = 2 WHERE id = 'deleted-task'", [])
-            .ok();
         connection.execute(
             "INSERT INTO tasks (id, title, status, created_at, updated_at, deleted_at) VALUES ('deleted-task', 'Deleted', 'todo', 1, 1, 2)",
             [],
