@@ -1691,18 +1691,97 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
     .build();
 }
 
+fn verify_backup_file(path: &std::path::Path) -> Result<(), String> {
+    let backup = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
+    let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if integrity != "ok" {
+        return Err(format!("Backup integrity check failed: {integrity}"));
+    }
+    let version: i64 = backup.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version != storage::CURRENT_SCHEMA_VERSION {
+        return Err(format!("Backup schema version mismatch: {version}"));
+    }
+    Ok(())
+}
+
+fn write_backup_atomically(
+    connection: &rusqlite::Connection,
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    if destination.is_dir() {
+        return Err("Backup destination must be a file, not a directory".to_string());
+    }
+    let parent = destination.parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let file_name = destination.file_name()
+        .ok_or_else(|| "Backup destination must include a file name".to_string())?
+        .to_string_lossy();
+    let token = uuid::Uuid::new_v4().to_string();
+    let temporary = parent.join(format!(".{file_name}.{token}.tmp"));
+    let previous = parent.join(format!(".{file_name}.{token}.previous"));
+    let temporary_sql_path = temporary.to_string_lossy().to_string();
+
+    if let Err(error) = connection.execute("VACUUM INTO ?1", params![temporary_sql_path]) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    if let Err(error) = verify_backup_file(&temporary) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    let had_previous = destination.exists();
+    if had_previous {
+        if let Err(error) = std::fs::rename(destination, &previous) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(format!("Could not stage the previous backup: {error}"));
+        }
+    }
+
+    if let Err(error) = std::fs::rename(&temporary, destination) {
+        if had_previous {
+            if let Err(restore_error) = std::fs::rename(&previous, destination) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(format!(
+                    "Could not install the new backup ({error}) or restore the previous backup ({restore_error})"
+                ));
+            }
+        }
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Could not install the new backup: {error}"));
+    }
+
+    if had_previous {
+        let _ = std::fs::remove_file(previous);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn backup_database(db: State<'_, storage::DbState>, destination: String) -> Result<(), String> {
-    let path = std::path::PathBuf::from(destination);
-    if path == db.1 { return Err("Backup destination cannot be the live database".to_string()); }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let requested_path = std::path::PathBuf::from(destination);
+    let absolute_path = if requested_path.is_absolute() {
+        requested_path
+    } else {
+        std::env::current_dir().map_err(|e| e.to_string())?.join(requested_path)
+    };
+    let parent = absolute_path.parent()
+        .ok_or_else(|| "Backup destination must include a parent directory".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    let file_name = absolute_path.file_name()
+        .ok_or_else(|| "Backup destination must include a file name".to_string())?;
+    let path = canonical_parent.join(file_name);
+    let live_path = std::fs::canonicalize(&db.1).unwrap_or_else(|_| db.1.clone());
+    if path == live_path {
+        return Err("Backup destination cannot be the live database".to_string());
     }
-    if path.exists() { std::fs::remove_file(&path).map_err(|e| e.to_string())?; }
     let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let destination = path.to_string_lossy().to_string();
-    connection.execute("VACUUM INTO ?1", params![destination]).map_err(|e| e.to_string())?;
-    Ok(())
+    write_backup_atomically(&connection, &path)
 }
 
 fn restore_database_connection(
@@ -3334,6 +3413,75 @@ mod reminder_pause_reschedule_delivery_tests {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
         assert_eq!(b_after_reschedule, ("skipped".to_string(), None, "cancelled".to_string()));
+    }
+}
+
+
+
+#[cfg(test)]
+mod atomic_backup_tests {
+    use super::write_backup_atomically;
+    use rusqlite::Connection;
+    use std::path::{Path, PathBuf};
+
+    fn unique_test_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "tick-note-{label}-{}.db",
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn assert_no_backup_temporary_files(destination: &Path) {
+        let parent = destination.parent().unwrap();
+        let prefix = format!(".{}.", destination.file_name().unwrap().to_string_lossy());
+        let leftovers = std::fs::read_dir(parent).unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(&prefix) && (name.ends_with(".tmp") || name.ends_with(".previous")))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "temporary backup files left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn successful_backup_replaces_existing_file_with_verified_database() {
+        let destination = unique_test_path("atomic-success");
+        std::fs::write(&destination, "old backup placeholder").unwrap();
+        let source = Connection::open_in_memory().unwrap();
+        source.execute_batch(
+            "CREATE TABLE backup_payload (value TEXT NOT NULL);
+             INSERT INTO backup_payload (value) VALUES ('new verified backup');",
+        ).unwrap();
+
+        write_backup_atomically(&source, &destination).unwrap();
+
+        let restored = Connection::open(&destination).unwrap();
+        let value: String = restored.query_row(
+            "SELECT value FROM backup_payload",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(value, "new verified backup");
+        assert_no_backup_temporary_files(&destination);
+        drop(restored);
+        std::fs::remove_file(destination).unwrap();
+    }
+
+    #[test]
+    fn failed_vacuum_preserves_existing_backup_and_cleans_temporary_file() {
+        let destination = unique_test_path("atomic-failure");
+        let original = "previous valid backup must survive";
+        std::fs::write(&destination, original).unwrap();
+        let mut source = Connection::open_in_memory().unwrap();
+        source.execute_batch("CREATE TABLE source_payload (value TEXT);").unwrap();
+
+        let tx = source.unchecked_transaction().unwrap();
+        let result = write_backup_atomically(&tx, &destination);
+        assert!(result.is_err(), "VACUUM INTO must fail inside an open transaction");
+        drop(tx);
+
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), original);
+        assert_no_backup_temporary_files(&destination);
+        std::fs::remove_file(destination).unwrap();
     }
 }
 
