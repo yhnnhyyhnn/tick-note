@@ -1515,7 +1515,7 @@ fn collect_due_reminder_notices(
             .map_err(|error| format!("Could not decode a due reminder row: {error}"))?
     };
 
-    for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
+    for (reminder_id, _task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
         let occurrence_key = scheduled_at.to_string();
         let execution_id = uuid::Uuid::new_v4().to_string();
         let inserted = tx.execute(
