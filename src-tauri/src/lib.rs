@@ -1222,6 +1222,23 @@ fn task_id_from_notification_extra(
         .map(str::to_owned)
 }
 
+fn task_can_receive_reminder_navigation(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks
+            WHERE id = ?1
+              AND status IN ('todo', 'in_progress')
+              AND deleted_at IS NULL
+              AND archived_at IS NULL
+        )",
+        params![task_id],
+        |row| row.get(0),
+    )
+}
+
 #[tauri::command]
 fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
     show_management_center(app.clone())?;
@@ -1516,11 +1533,7 @@ pub fn run() {
                 };
                 let state = notification_app.state::<storage::DbState>();
                 let task_is_available = state.0.lock().ok().and_then(|connection| {
-                    connection.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL)",
-                        params![task_id],
-                        |row| row.get::<_, bool>(0),
-                    ).ok()
+                    task_can_receive_reminder_navigation(&connection, &task_id).ok()
                 }).unwrap_or(false);
                 if task_is_available {
                     let _ = open_task_from_reminder(notification_app.clone(), task_id);
@@ -2192,9 +2205,11 @@ mod recurrence_calendar_boundary_tests {
 
 #[cfg(test)]
 mod notification_activation_tests {
-    use super::task_id_from_notification_extra;
+    use super::{task_can_receive_reminder_navigation, task_id_from_notification_extra};
+    use crate::storage;
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use std::path::Path;
 
     fn payload(entries: &[(&str, Value)]) -> HashMap<String, Value> {
         entries.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
@@ -2214,5 +2229,37 @@ mod notification_activation_tests {
         assert_eq!(task_id_from_notification_extra(&HashMap::new()), None);
         assert_eq!(task_id_from_notification_extra(&payload(&[("task_id", json!(42))])), None);
         assert_eq!(task_id_from_notification_extra(&payload(&[("task_id", json!("  "))])), None);
+    }
+
+    #[test]
+    fn only_active_non_archived_tasks_accept_notification_navigation() {
+        let connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        for (id, status) in [
+            ("active-task", "todo"),
+            ("progress-task", "in_progress"),
+            ("completed-task", "completed"),
+            ("cancelled-task", "cancelled"),
+        ] {
+            connection.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES (?1, ?1, ?2, 1, 1)",
+                params![id, status],
+            ).expect("task should be inserted");
+        }
+        connection.execute("UPDATE tasks SET deleted_at = 2 WHERE id = 'deleted-task'", [])
+            .ok();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at, deleted_at) VALUES ('deleted-task', 'Deleted', 'todo', 1, 1, 2)",
+            [],
+        ).expect("deleted task should be inserted");
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at, archived_at) VALUES ('archived-task', 'Archived', 'todo', 1, 1, 2)",
+            [],
+        ).expect("archived task should be inserted");
+
+        assert!(task_can_receive_reminder_navigation(&connection, "active-task").unwrap());
+        assert!(task_can_receive_reminder_navigation(&connection, "progress-task").unwrap());
+        for id in ["completed-task", "cancelled-task", "deleted-task", "archived-task", "missing-task"] {
+            assert!(!task_can_receive_reminder_navigation(&connection, id).unwrap(), "{id} must not be navigable from a stale reminder");
+        }
     }
 }
