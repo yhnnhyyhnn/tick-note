@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -23,6 +23,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 3 {
         connection.execute_batch(include_str!("../migrations/0003_reminder_snooze.sql"))?;
+        version = 3;
+    }
+    if version < 4 {
+        connection.execute_batch(include_str!("../migrations/0004_note_categories_tags.sql"))?;
     }
     Ok(())
 }
@@ -71,6 +75,11 @@ mod tests {
         assert_eq!(title, "Keep this task");
         assert_eq!(table_count, 1);
         assert_eq!(snooze_table_count, 1);
+        let note_tags_table_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'note_tags'",
+            [], |row| row.get(0),
+        ).expect("note tag table should be queryable");
+        assert_eq!(note_tags_table_count, 1);
     }
 
     #[test]
@@ -118,6 +127,25 @@ mod tests {
         assert_eq!(windows, 0, "deleting a note should remove its window state");
         assert_eq!(links, 0, "deleting a note should remove its note-task links");
         assert_eq!(tasks, 1, "deleting a note must not delete its tasks");
+    }
+
+    #[test]
+    fn note_category_and_tag_links_cascade_without_deleting_notes() {
+        let connection = open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute("INSERT INTO categories (id, name, created_at, updated_at) VALUES ('cat-1', 'Work', 1, 1)", []).unwrap();
+        connection.execute("INSERT INTO tags (id, name, color) VALUES ('tag-1', 'Focus', '#9a8bc2')", []).unwrap();
+        connection.execute("INSERT INTO notes (id, title, created_at, updated_at, category_id) VALUES ('note-1', 'Note', 1, 1, 'cat-1')", []).unwrap();
+        connection.execute("INSERT INTO note_tags (note_id, tag_id) VALUES ('note-1', 'tag-1')", []).unwrap();
+        connection.execute("DELETE FROM categories WHERE id = 'cat-1'", []).unwrap();
+        let category: Option<String> = connection.query_row("SELECT category_id FROM notes WHERE id = 'note-1'", [], |row| row.get(0)).unwrap();
+        assert_eq!(category, None, "category deletion should unassign notes");
+        connection.execute("INSERT INTO notes (id, title, created_at, updated_at) VALUES ('note-2', 'Second', 1, 1)", []).unwrap();
+        connection.execute("INSERT INTO note_tags (note_id, tag_id) VALUES ('note-2', 'tag-1')", []).unwrap();
+        connection.execute("DELETE FROM tags WHERE id = 'tag-1'", []).unwrap();
+        let remaining: i64 = connection.query_row("SELECT COUNT(*) FROM note_tags", [], |row| row.get(0)).unwrap();
+        let notes: i64 = connection.query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0)).unwrap();
+        assert_eq!(remaining, 0, "tag deletion should remove note-tag links");
+        assert_eq!(notes, 2, "deleting category or tag must not delete notes");
     }
 
     #[test]
