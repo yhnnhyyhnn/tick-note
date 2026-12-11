@@ -190,7 +190,6 @@ fn recover_existing_note_window_position(window: &tauri::WebviewWindow, app: &Ap
     ));
 }
 
-#[tauri::command]
 fn persist_note_window_visible_state(
     db: &storage::DbState,
     note_id: &str,
@@ -216,6 +215,7 @@ fn rollback_note_window_show(
     }
 }
 
+#[tauri::command]
 fn create_note_window(
     app: AppHandle,
     db: State<'_, storage::DbState>,
