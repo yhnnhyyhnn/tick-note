@@ -5,8 +5,8 @@
          Do not run for major upgrades, which must preserve the user's preference. -->
     <CustomAction
       Id="RemoveTickNoteAutostart"
-      Directory="SystemFolder"
-      ExeCommand='/C reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Tick Note" /f'
+      Directory="System64Folder"
+      ExeCommand='cmd.exe /C reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Tick Note" /f'
       Execute="deferred"
       Impersonate="yes"
       Return="ignore" />
