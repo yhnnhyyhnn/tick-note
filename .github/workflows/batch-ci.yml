@@ -7,8 +7,15 @@ on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
+  # A periodic safety net retries the cheap gate after a CI run has finished.
+  # This covers cases where the workflow_run event is not delivered or a close
+  # event was skipped because a main-branch CI run was still active.
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
-# Serialize counting/dispatch so multiple close events cannot start overlapping batches.
+# Serialize counting/dispatch so multiple close, completion, or scheduled events
+# cannot start overlapping batches.
 concurrency:
   group: tick-note-batch-ci-gate
   cancel-in-progress: false
@@ -22,7 +29,9 @@ jobs:
   dispatch-batch:
     if: >-
       (github.event_name == 'pull_request' && github.event.pull_request.merged == true) ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch CI after five merged PRs
@@ -33,7 +42,7 @@ jobs:
           set -euo pipefail
 
           # Do not queue a duplicate batch while a CI run is already queued or running.
-          active_runs=$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?branch=main&per_page=100" \
+          active_runs=$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?branch=main&per_page=100" \\
             --jq '[.workflow_runs[] | select(.status == "queued" or .status == "in_progress")] | length')
           if [ "$active_runs" -gt 0 ]; then
             echo "A main-branch CI run is already queued or running; skipping this gate event."
@@ -41,7 +50,7 @@ jobs:
           fi
 
           # The last successful main CI run's head SHA is the batch baseline.
-          baseline_sha=$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?branch=main&per_page=100" \
+          baseline_sha=$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?branch=main&per_page=100" \\
             --jq '[.workflow_runs[] | select(.conclusion == "success")] | first | .head_sha // empty')
           if [ -z "$baseline_sha" ]; then
             echo "::error::No successful main-branch CI run exists to establish the first batch baseline."
@@ -54,9 +63,9 @@ jobs:
           # Exclude the PR that produced the baseline commit itself. Its merge timestamp
           # can be a second later than the commit timestamp, so date-only filtering
           # incorrectly counts the baseline PR as part of the next batch.
-          merged_since_baseline=$(BASELINE_DATE="${baseline_date}" BASELINE_SHA="${baseline_sha}" gh api --paginate \
-            "repos/${GH_REPO}/pulls?state=closed&base=main&per_page=100" \
-            --jq '.[] | select(.merged_at != null and .merged_at > env.BASELINE_DATE and .merge_commit_sha != env.BASELINE_SHA) | .number' \
+          merged_since_baseline=$(BASELINE_DATE="${baseline_date}" BASELINE_SHA="${baseline_sha}" gh api --paginate \\
+            "repos/${GH_REPO}/pulls?state=closed&base=main&per_page=100" \\
+            --jq '.[] | select(.merged_at != null and .merged_at > env.BASELINE_DATE and .merge_commit_sha != env.BASELINE_SHA) | .number' \\
             | wc -l | tr -d ' ')
 
           echo "Merged PRs since the last successful CI snapshot: ${merged_since_baseline}"
