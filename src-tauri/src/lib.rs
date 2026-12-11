@@ -1211,7 +1211,6 @@ fn start_reminder_scheduler(app: AppHandle) {
         std::thread::sleep(std::time::Duration::from_secs(5));
     });
 }
-#[tauri::command]
 fn task_id_from_notification_extra(
     extra: &std::collections::HashMap<String, serde_json::Value>,
 ) -> Option<String> {
@@ -1223,6 +1222,7 @@ fn task_id_from_notification_extra(
         .map(str::to_owned)
 }
 
+#[tauri::command]
 fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
     show_management_center(app.clone())?;
     app.emit("navigate-task", task_id).map_err(|e| e.to_string())
