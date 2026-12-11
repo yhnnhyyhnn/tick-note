@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Report partial floating-note window cleanup/recreation failures after backup data has been restored, while continuing to recover other notes.
 - Make reminder occurrence creation, recurrence advancement, and retry scheduling one rollback-safe SQLite transaction; persist scheduler failures for diagnosis.
 - Report startup note-window restore failures and continue restoring other visible notes instead of silently dropping failures.
 
