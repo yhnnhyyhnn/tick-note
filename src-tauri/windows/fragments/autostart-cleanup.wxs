@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Remove only Tick Note's per-user Run value on a full MSI uninstall.
+         Do not run for major upgrades, which must preserve the user's preference. -->
+    <CustomAction
+      Id="RemoveTickNoteAutostart"
+      Directory="SystemFolder"
+      ExeCommand='/C reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "Tick Note" /f'
+      Execute="deferred"
+      Impersonate="yes"
+      Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveTickNoteAutostart" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
