@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getAnalyticsBounds, getAnalyticsMetrics } from "./analytics";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 const params = new URLSearchParams(window.location.search);
@@ -197,35 +198,22 @@ function toDateInputValue(date: Date) {
 const todayForAnalytics = new Date();
 const analyticsStartDate = ref(toDateInputValue(new Date(todayForAnalytics.getFullYear(), todayForAnalytics.getMonth(), 1)));
 const analyticsEndDate = ref(toDateInputValue(todayForAnalytics));
-const analyticsBounds = computed(() => {
-  const now = new Date();
-  let start: Date;
-  let end: Date;
-  if (analyticsRange.value === "day") {
-    start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    end = new Date(start); end.setDate(end.getDate() + 1);
-  } else if (analyticsRange.value === "week") {
-    start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
-    end = new Date(start); end.setDate(end.getDate() + 7);
-  } else if (analyticsRange.value === "custom") {
-    start = new Date(analyticsStartDate.value + "T00:00:00");
-    end = new Date(analyticsEndDate.value + "T00:00:00");
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end < start) {
-      start = new Date(now.getFullYear(), now.getMonth(), 1);
-      end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-    } else end.setDate(end.getDate() + 1);
-  } else {
-    start = new Date(now.getFullYear(), now.getMonth(), 1);
-    end = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-  }
-  return { start: Math.floor(start.getTime() / 1000), end: Math.floor(end.getTime() / 1000) };
-});
-const analyticsTasks = computed(() => tasks.value.filter(task => task.created_at >= analyticsBounds.value.start && task.created_at < analyticsBounds.value.end));
-const analyticsCompleted = computed(() => analyticsTasks.value.filter(task => task.status === "completed").length);
-const analyticsEligible = computed(() => analyticsTasks.value.filter(task => task.status !== "cancelled").length);
-const analyticsCompletionRate = computed(() => analyticsEligible.value ? Math.round(analyticsCompleted.value / analyticsEligible.value * 100) : 0);
-const analyticsOverdue = computed(() => analyticsTasks.value.filter(task => (task.status === "todo" || task.status === "in_progress") && task.due_at !== null && task.due_at < Date.now() / 1000).length);
+const analyticsBounds = computed(() => getAnalyticsBounds(
+  analyticsRange.value,
+  new Date(),
+  analyticsStartDate.value,
+  analyticsEndDate.value,
+));
+const analyticsMetrics = computed(() => getAnalyticsMetrics(
+  tasks.value,
+  analyticsBounds.value,
+  Math.floor(Date.now() / 1000),
+));
+const analyticsTasks = computed(() => analyticsMetrics.value.periodTasks);
+const analyticsCompleted = computed(() => analyticsMetrics.value.completedCount);
+const analyticsEligible = computed(() => analyticsMetrics.value.eligibleCount);
+const analyticsCompletionRate = computed(() => analyticsMetrics.value.completionRate);
+const analyticsOverdue = computed(() => analyticsMetrics.value.overdueCount);
 const analyticsCategoryDistribution = computed(() => [
   { id: "uncategorized", name: "未分类", count: analyticsTasks.value.filter(task => !task.category_id).length },
   ...categories.value.map(category => ({ id: category.id, name: category.name, count: analyticsTasks.value.filter(task => task.category_id === category.id).length }))
@@ -861,7 +849,7 @@ onBeforeUnmount(() => {
             <div class="analytics-range-switch"><button :class="{active:analyticsRange==='day'}" @click="analyticsRange='day'">今天</button><button :class="{active:analyticsRange==='week'}" @click="analyticsRange='week'">本周</button><button :class="{active:analyticsRange==='month'}" @click="analyticsRange='month'">本月</button><button :class="{active:analyticsRange==='custom'}" @click="analyticsRange='custom'">自定义</button></div>
             <div v-if="analyticsRange==='custom'" class="analytics-custom-dates"><label>开始 <input v-model="analyticsStartDate" type="date"/></label><label>结束 <input v-model="analyticsEndDate" type="date"/></label></div>
           </div>
-          <div class="analytics-cards"><article class="stat-card"><span>周期内创建</span><strong>{{analyticsTasks.length}}</strong><small>按任务创建日期统计</small></article><article class="stat-card"><span>完成率</span><strong>{{analyticsCompletionRate}}%</strong><small>{{analyticsCompleted}} 项已完成（排除已取消）</small></article><article class="stat-card"><span>周期内逾期</span><strong>{{analyticsOverdue}}</strong><small>周期内创建且当前仍逾期</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>全部已完成任务的平均耗时</small></article></div>
+          <div class="analytics-cards"><article class="stat-card"><span>周期内创建</span><strong>{{analyticsTasks.length}}</strong><small>按任务创建日期统计</small></article><article class="stat-card"><span>完成率</span><strong>{{analyticsCompletionRate}}%</strong><small>按当前状态统计：{{analyticsCompleted}} 项已完成（排除已取消）</small></article><article class="stat-card"><span>周期内逾期</span><strong>{{analyticsOverdue}}</strong><small>周期内创建且当前仍逾期（按当前状态）</small></article><article class="stat-card"><span>平均完成耗时</span><strong>{{averageCompletionHours}}h</strong><small>全部已完成任务的平均耗时</small></article></div>
           <div class="analytics-distribution-grid">
             <article class="panel analytics-summary"><h2>分类分布</h2><div v-for="item in analyticsCategoryDistribution" :key="item.id" class="distribution-row"><span>{{item.name}}</span><div><i :style="{width:(analyticsTasks.length?item.count/analyticsTasks.length*100:0)+'%'}"></i></div><strong>{{item.count}}</strong></div><p v-if="!analyticsCategoryDistribution.length" class="analytics-empty">所选周期内暂无任务。</p></article>
             <article class="panel analytics-summary"><h2>优先级分布</h2><div v-for="item in analyticsPriorityDistribution" :key="item.id" class="distribution-row"><span>{{item.name}}</span><div><i :style="{width:(analyticsTasks.length?item.count/analyticsTasks.length*100:0)+'%'}"></i></div><strong>{{item.count}}</strong></div><p v-if="!analyticsPriorityDistribution.length" class="analytics-empty">所选周期内暂无任务。</p></article>
