@@ -1178,6 +1178,8 @@ fn start_reminder_scheduler(app: AppHandle) {
             let delivered = app.notification().builder()
                 .title("Tick Note · 任务提醒")
                 .body(notice.title.clone())
+                .extra("task_id", notice.task_id.clone())
+                .extra("execution_id", notice.execution_id.clone())
                 .show()
                 .is_ok();
             let state = app.state::<storage::DbState>();
@@ -1210,6 +1212,17 @@ fn start_reminder_scheduler(app: AppHandle) {
     });
 }
 #[tauri::command]
+fn task_id_from_notification_extra(
+    extra: &std::collections::HashMap<String, serde_json::Value>,
+) -> Option<String> {
+    extra
+        .get("task_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|task_id| !task_id.is_empty())
+        .map(str::to_owned)
+}
+
 fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
     show_management_center(app.clone())?;
     app.emit("navigate-task", task_id).map_err(|e| e.to_string())
@@ -1488,6 +1501,31 @@ pub fn run() {
             let connection = storage::open(&db_path)
                 .expect("Unable to initialize Tick Note database");
             app.manage(storage::DbState(std::sync::Mutex::new(connection), db_path));
+
+            use tauri_plugin_notification::NotificationExt;
+            let notification_app = app.handle().clone();
+            app.handle().notification().on_action(move |action| {
+                if action.action_id() != "tap" {
+                    return;
+                }
+                let Some(notification) = action.notification() else {
+                    return;
+                };
+                let Some(task_id) = task_id_from_notification_extra(notification.extra()) else {
+                    return;
+                };
+                let state = notification_app.state::<storage::DbState>();
+                let task_is_available = state.0.lock().ok().and_then(|connection| {
+                    connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL)",
+                        params![task_id],
+                        |row| row.get::<_, bool>(0),
+                    ).ok()
+                }).unwrap_or(false);
+                if task_is_available {
+                    let _ = open_task_from_reminder(notification_app.clone(), task_id);
+                }
+            })?;
 
             use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
             let manager_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
@@ -2148,5 +2186,33 @@ mod recurrence_calendar_boundary_tests {
 
         assert_eq!((daily_local.month(), daily_local.day(), daily_local.hour()), (3, 8, 9));
         assert_eq!((weekly_local.month(), weekly_local.day(), weekly_local.hour()), (3, 14, 9));
+    }
+}
+
+
+#[cfg(test)]
+mod notification_activation_tests {
+    use super::task_id_from_notification_extra;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+
+    fn payload(entries: &[(&str, Value)]) -> HashMap<String, Value> {
+        entries.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect()
+    }
+
+    #[test]
+    fn extracts_task_id_from_native_notification_payload() {
+        let extra = payload(&[
+            ("task_id", json!("task-123")),
+            ("execution_id", json!("execution-456")),
+        ]);
+        assert_eq!(task_id_from_notification_extra(&extra).as_deref(), Some("task-123"));
+    }
+
+    #[test]
+    fn ignores_missing_non_string_and_blank_task_ids() {
+        assert_eq!(task_id_from_notification_extra(&HashMap::new()), None);
+        assert_eq!(task_id_from_notification_extra(&payload(&[("task_id", json!(42))])), None);
+        assert_eq!(task_id_from_notification_extra(&payload(&[("task_id", json!("  "))])), None);
     }
 }
