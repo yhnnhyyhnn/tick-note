@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Record reminder popup show/focus/build and management UI event delivery failures without changing OS notification delivery or retry semantics.
 - Record tray menu, tray click, global shortcut, and notification navigation failures in the shared app diagnostics log instead of silently discarding errors.
 - Distinguish management-center cache refresh errors from database restore failures so a committed restore is never reported as failed.
 - Fix Rust query-row temporary lifetimes in the reminder scheduler so due/ready reminder rows are fully collected before prepared statements are dropped.
