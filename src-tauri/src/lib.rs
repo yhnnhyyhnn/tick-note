@@ -2584,7 +2584,7 @@ pub fn run() {
                     }
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                         if let Err(error) = persist_note_window(window) {
-                            eprintln!("Tick Note: {error}");
+                            log_app_diagnostic(window.app_handle(), "note-window-geometry", &error.to_string());
                         }
                     }
                     _ => {}
@@ -4304,5 +4304,48 @@ mod note_window_visibility_persistence_tests {
             |row| row.get(0),
         ).expect("visibility should remain readable");
         assert!(hidden);
+    }
+}
+
+
+#[cfg(test)]
+mod app_diagnostic_log_tests {
+    use super::append_app_diagnostic;
+    use std::path::PathBuf;
+
+    fn temporary_log_directory() -> PathBuf {
+        std::env::temp_dir().join(format!("tick-note-diagnostics-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn app_diagnostics_append_component_and_message() {
+        let directory = temporary_log_directory();
+
+        append_app_diagnostic(&directory, "note-window-restore", "note-123 failed to reopen")
+            .expect("diagnostic should be written");
+
+        let content = std::fs::read_to_string(directory.join("app-diagnostics.log"))
+            .expect("diagnostic file should be readable");
+        assert!(content.contains("[note-window-restore] note-123 failed to reopen"));
+        std::fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn app_diagnostics_rotate_after_one_megabyte() {
+        let directory = temporary_log_directory();
+        std::fs::create_dir_all(&directory).expect("temporary directory should be created");
+        std::fs::write(directory.join("app-diagnostics.log"), vec![b'x'; 1_048_577])
+            .expect("large log should be created");
+
+        append_app_diagnostic(&directory, "test", "after rotation")
+            .expect("diagnostic should be written after rotation");
+
+        let rotated = std::fs::metadata(directory.join("app-diagnostics.log.1"))
+            .expect("rotated log should exist");
+        assert_eq!(rotated.len(), 1_048_577);
+        let current = std::fs::read_to_string(directory.join("app-diagnostics.log"))
+            .expect("current log should be readable");
+        assert!(current.contains("[test] after rotation"));
+        std::fs::remove_dir_all(directory).expect("temporary directory should be removed");
     }
 }
