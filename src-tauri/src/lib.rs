@@ -4230,3 +4230,66 @@ mod note_window_recovery_error_tests {
         assert_eq!(format_note_window_recovery_failures(&[]), "");
     }
 }
+
+
+#[cfg(test)]
+mod note_window_visibility_persistence_tests {
+    use super::persist_note_window_visible;
+    use crate::storage;
+    use rusqlite::Connection;
+    use std::path::Path;
+
+    fn add_hidden_note_window(connection: &Connection) {
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('visibility-note', 'Visibility note', 1, 1)",
+            [],
+        ).expect("note should be inserted");
+        connection.execute(
+            "INSERT INTO note_windows (id, note_id, is_hidden, updated_at) VALUES ('visibility-window', 'visibility-note', 1, 1)",
+            [],
+        ).expect("hidden window state should be inserted");
+    }
+
+    #[test]
+    fn note_visibility_is_persisted_only_after_native_show_succeeds() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_hidden_note_window(&connection);
+
+        let before: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'visibility-note'",
+            [],
+            |row| row.get(0),
+        ).expect("initial visibility should be readable");
+        assert!(before);
+
+        persist_note_window_visible(&connection, "visibility-note")
+            .expect("visible state should persist after successful show");
+
+        let after: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'visibility-note'",
+            [],
+            |row| row.get(0),
+        ).expect("updated visibility should be readable");
+        assert!(!after);
+    }
+
+    #[test]
+    fn failed_visibility_persistence_keeps_note_marked_hidden() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_hidden_note_window(&connection);
+        connection.execute_batch(
+            "CREATE TRIGGER fail_note_visibility_update
+             BEFORE UPDATE OF is_hidden ON note_windows
+             BEGIN SELECT RAISE(ABORT, 'forced visibility failure'); END;",
+        ).expect("failure trigger should be installed");
+
+        assert!(persist_note_window_visible(&connection, "visibility-note").is_err());
+
+        let hidden: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'visibility-note'",
+            [],
+            |row| row.get(0),
+        ).expect("visibility should remain readable");
+        assert!(hidden);
+    }
+}
