@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Cancel pending reminder executions and snoozes when tasks are completed or cancelled, and recheck queued notices before native delivery to prevent stale notifications after task state changes.
+
+### Fixed
 - Preserve manually paused reminder schedules when restoring deleted tasks; expire overdue schedules and cancel pending deliveries on deletion.
 
 ### Fixed
