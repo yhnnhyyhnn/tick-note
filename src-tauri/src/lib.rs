@@ -191,6 +191,31 @@ fn recover_existing_note_window_position(window: &tauri::WebviewWindow, app: &Ap
 }
 
 #[tauri::command]
+fn persist_note_window_visible_state(
+    db: &storage::DbState,
+    note_id: &str,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|error| format!("Failed to lock database to persist note visibility: {error}"))?;
+    persist_note_window_visible(&connection, note_id)
+}
+
+fn rollback_note_window_show(
+    window: &tauri::WebviewWindow,
+    primary_error: String,
+) -> String {
+    match window.hide() {
+        Ok(()) => primary_error,
+        Err(hide_error) => match window.destroy() {
+            Ok(()) => format!(
+                "{primary_error}; additionally failed to hide the native note window ({hide_error}), so it was destroyed"
+            ),
+            Err(destroy_error) => format!(
+                "{primary_error}; failed to hide the native note window ({hide_error}) and destroy it ({destroy_error})"
+            ),
+        },
+    }
+}
+
 fn create_note_window(
     app: AppHandle,
     db: State<'_, storage::DbState>,
@@ -211,13 +236,16 @@ fn create_note_window(
         ).map_err(|e| e.to_string())?;
         if !active { return Err("便签已归档或已移入回收站".to_string()); }
         connection.execute(
-            "INSERT OR IGNORE INTO note_windows (id, note_id, updated_at) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO note_windows (id, note_id, is_hidden, updated_at) VALUES (?1, ?2, 1, ?3)",
             params![uuid::Uuid::new_v4().to_string(), id, now],
         ).map_err(|e| e.to_string())?;
-        connection.execute(
-            "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
+        let changed = connection.execute(
+            "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
             params![now, id],
         ).map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!("便签窗口状态不存在，无法安全打开便签 {id}"));
+        }
         connection.query_row(
             "SELECT x, y, width, height, always_on_top, monitor_id, scale_factor FROM note_windows WHERE note_id = ?1",
             params![id],
@@ -236,10 +264,19 @@ fn create_note_window(
     if let Some(existing) = app.get_webview_window(&label) {
         // Hidden note webviews keep their Vue state alive. Refresh from SQLite before
         // showing the existing surface so edits made elsewhere cannot remain stale.
-        existing.emit("refresh-note-window", ()).map_err(|e| e.to_string())?;
+        if let Err(error) = existing.emit("refresh-note-window", ()) {
+            return Err(rollback_note_window_show(&existing, error.to_string()));
+        }
         recover_existing_note_window_position(&existing, &app);
-        existing.show().map_err(|e| e.to_string())?;
-        existing.set_focus().map_err(|e| e.to_string())?;
+        if let Err(error) = existing.show() {
+            return Err(rollback_note_window_show(&existing, error.to_string()));
+        }
+        if let Err(error) = persist_note_window_visible_state(&db, &id) {
+            return Err(rollback_note_window_show(&existing, error));
+        }
+        if let Err(error) = existing.set_focus() {
+            eprintln!("Tick Note: note window {id} was shown but could not be focused: {error}");
+        }
         return Ok(label);
     }
 
@@ -268,7 +305,12 @@ fn create_note_window(
             y.round() as i32,
         ));
     }
-    window.show().map_err(|e| e.to_string())?;
+    if let Err(error) = window.show() {
+        return Err(rollback_note_window_show(&window, error.to_string()));
+    }
+    if let Err(error) = persist_note_window_visible_state(&db, &id) {
+        return Err(rollback_note_window_show(&window, error));
+    }
 
     Ok(label)
 }
