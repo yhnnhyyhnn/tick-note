@@ -149,6 +149,41 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_existing_v3_database_and_preserves_notes_and_tasks() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(include_str!("../migrations/0001_initial.sql")).unwrap();
+        connection.execute_batch(include_str!("../migrations/0002_reminder_delivery_state.sql")).unwrap();
+        connection.execute_batch(include_str!("../migrations/0003_reminder_snooze.sql")).unwrap();
+        connection.execute("INSERT INTO notes (id, title, content, created_at, updated_at) VALUES ('legacy-note', 'Keep note', 'Keep content', 1, 1)", []).unwrap();
+        connection.execute("INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('legacy-task-v3', 'Keep task', 1, 1)", []).unwrap();
+
+        migrate(&connection).expect("v3 database should migrate to current schema");
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let note: (String, String, Option<String>) = connection.query_row(
+            "SELECT title, content, category_id FROM notes WHERE id = 'legacy-note'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        let task_title: String = connection.query_row(
+            "SELECT title FROM tasks WHERE id = 'legacy-task-v3'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(note, ("Keep note".to_string(), "Keep content".to_string(), None));
+        assert_eq!(task_title, "Keep task");
+    }
+
+    #[test]
+    fn note_tag_links_are_unique_and_cascade_when_note_is_deleted() {
+        let connection = open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute("INSERT INTO tags (id, name, color) VALUES ('tag-unique', 'Unique', '#9a8bc2')", []).unwrap();
+        connection.execute("INSERT INTO notes (id, title, created_at, updated_at) VALUES ('note-unique', 'Note', 1, 1)", []).unwrap();
+        connection.execute("INSERT INTO note_tags (note_id, tag_id) VALUES ('note-unique', 'tag-unique')", []).unwrap();
+        assert!(connection.execute("INSERT INTO note_tags (note_id, tag_id) VALUES ('note-unique', 'tag-unique')", []).is_err());
+        connection.execute("DELETE FROM notes WHERE id = 'note-unique'", []).unwrap();
+        let links: i64 = connection.query_row("SELECT COUNT(*) FROM note_tags", [], |row| row.get(0)).unwrap();
+        assert_eq!(links, 0);
+    }
+
+    #[test]
     fn initializes_versioned_schema() {
         let connection = open(Path::new(":memory:")).expect("schema should initialize");
         let version: i64 = connection
