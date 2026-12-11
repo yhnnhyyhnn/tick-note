@@ -107,3 +107,5 @@
 - [x] Rust cargo check 与 cargo test。
 - [x] Windows CI NSIS/MSI 安装包构建与产物上传。
 - [ ] 本清单中的 Windows 真机运行验收。
+
+- [ ] 模拟托盘批量显示/隐藏时任一便签窗口可见性查询失败，确认批量操作中止并记录诊断日志。

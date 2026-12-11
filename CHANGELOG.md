@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Abort tray show/hide-all when any native note-window visibility query fails, avoiding an unintended bulk show/hide decision based on an unknown state.
+
+### Fixed
 - Abort backup restoration when a native note-window visibility check fails, rather than treating an unknown visibility state as hidden.
 
 ### Fixed

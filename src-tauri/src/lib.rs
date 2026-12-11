@@ -2457,11 +2457,35 @@ fn persist_note_window_visible(
     Ok(())
 }
 
+fn determine_bulk_note_visibility(
+    visibility_results: impl IntoIterator<Item = Result<bool, String>>,
+) -> Result<bool, String> {
+    let mut any_visible = false;
+    for visibility in visibility_results {
+        match visibility {
+            Ok(true) => any_visible = true,
+            Ok(false) => {}
+            Err(error) => {
+                return Err(format!("无法确认全部便签窗口的可见状态：{error}"));
+            }
+        }
+    }
+    Ok(any_visible)
+}
+
 fn toggle_all_note_windows(app: &AppHandle) {
     let windows: Vec<_> = app.webview_windows().into_values()
         .filter(|window| window.label().starts_with("note-"))
         .collect();
-    let should_hide = windows.iter().any(|window| window.is_visible().unwrap_or(false));
+    let should_hide = match determine_bulk_note_visibility(
+        windows.iter().map(|window| window.is_visible().map_err(|error| error.to_string()))
+    ) {
+        Ok(should_hide) => should_hide,
+        Err(error) => {
+            log_app_diagnostic(app, "tray-note-windows", &format!("Aborted bulk visibility toggle: {error}"));
+            return;
+        }
+    };
 
     if should_hide {
         // Let each Vue surface flush its debounced edit before the native window hides.
@@ -4718,6 +4742,40 @@ mod backup_restore_visibility_guard_tests {
             Err("native visibility query failed".to_string()),
         ]).expect_err("visibility query failure must block restore");
         assert!(error.contains("无法确认桌面便签窗口是否全部隐藏"));
+        assert!(error.contains("native visibility query failed"));
+    }
+}
+
+
+#[cfg(test)]
+mod tray_bulk_visibility_guard_tests {
+    use super::determine_bulk_note_visibility;
+
+    #[test]
+    fn bulk_toggle_hides_when_any_window_is_confirmed_visible() {
+        assert_eq!(
+            determine_bulk_note_visibility([Ok(false), Ok(true), Ok(false)]),
+            Ok(true),
+        );
+    }
+
+    #[test]
+    fn bulk_toggle_shows_when_all_windows_are_confirmed_hidden() {
+        assert_eq!(
+            determine_bulk_note_visibility([Ok(false), Ok(false)]),
+            Ok(false),
+        );
+        assert_eq!(determine_bulk_note_visibility(std::iter::empty()), Ok(false));
+    }
+
+    #[test]
+    fn bulk_toggle_aborts_when_any_visibility_query_fails() {
+        let error = determine_bulk_note_visibility([
+            Ok(false),
+            Err("native visibility query failed".to_string()),
+            Ok(true),
+        ]).expect_err("unknown visibility must abort the bulk toggle");
+        assert!(error.contains("无法确认全部便签窗口的可见状态"));
         assert!(error.contains("native visibility query failed"));
     }
 }
