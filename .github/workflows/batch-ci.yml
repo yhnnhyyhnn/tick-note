@@ -51,10 +51,12 @@ jobs:
           baseline_date=$(gh api "repos/${GH_REPO}/commits/${baseline_sha}" --jq '.commit.committer.date')
           echo "Last successful CI baseline: ${baseline_sha} (${baseline_date})"
 
-          # Count merged PRs whose merge timestamps are later than the baseline commit.
-          merged_since_baseline=$(BASELINE_DATE="$baseline_date" gh api --paginate \
+          # Exclude the PR that produced the baseline commit itself. Its merge timestamp
+          # can be a second later than the commit timestamp, so date-only filtering
+          # incorrectly counts the baseline PR as part of the next batch.
+          merged_since_baseline=$(BASELINE_DATE="${baseline_date}" BASELINE_SHA="${baseline_sha}" gh api --paginate \
             "repos/${GH_REPO}/pulls?state=closed&base=main&per_page=100" \
-            --jq '.[] | select(.merged_at != null and .merged_at > env.BASELINE_DATE) | .number' \
+            --jq '.[] | select(.merged_at != null and .merged_at > env.BASELINE_DATE and .merge_commit_sha != env.BASELINE_SHA) | .number' \
             | wc -l | tr -d ' ')
 
           echo "Merged PRs since the last successful CI snapshot: ${merged_since_baseline}"
