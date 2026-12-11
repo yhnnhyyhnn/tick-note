@@ -2475,7 +2475,9 @@ fn show_management_center(app: AppHandle) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            let _ = show_management_center(app.clone());
+            if let Err(error) = show_management_center(app.clone()) {
+                log_app_diagnostic(app, "single-instance", &format!("Could not activate existing management center: {error}"));
+            }
         }))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -2677,7 +2679,13 @@ pub fn run() {
             if window.label() == "manager" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
-                    let _ = window.hide();
+                    if let Err(error) = window.hide() {
+                        log_app_diagnostic(
+                            window.app_handle(),
+                            "manager-lifecycle",
+                            &format!("Could not hide management center to tray: {error}"),
+                        );
+                    }
                 }
             } else if window.label().starts_with("note-") {
                 match event {
