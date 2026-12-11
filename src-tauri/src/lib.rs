@@ -1835,6 +1835,31 @@ fn restore_database_connection(
     Ok(())
 }
 
+#[cfg(windows)]
+fn windows_file_identity(path: &std::path::Path) -> Result<(u32, u64), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut information = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    let succeeded = unsafe {
+        GetFileInformationByHandle(file.as_raw_handle() as _, information.as_mut_ptr())
+    };
+    if succeeded == 0 {
+        return Err(format!(
+            "Unable to identify restore source file: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let information = unsafe { information.assume_init() };
+    let file_index = (u64::from(information.nFileIndexHigh) << 32)
+        | u64::from(information.nFileIndexLow);
+    Ok((information.dwVolumeSerialNumber, file_index))
+}
+
 fn ensure_restore_source_is_not_live_database(
     source: &std::path::Path,
     live_database: &std::path::Path,
@@ -1860,21 +1885,10 @@ fn ensure_restore_source_is_not_live_database(
 
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        if let (
-            Some(source_volume),
-            Some(live_volume),
-            Some(source_index),
-            Some(live_index),
-        ) = (
-            source_metadata.volume_serial_number(),
-            live_metadata.volume_serial_number(),
-            source_metadata.file_index(),
-            live_metadata.file_index(),
-        ) {
-            if source_volume == live_volume && source_index == live_index {
-                return Err("Cannot restore from the active database file".to_string());
-            }
+        let source_identity = windows_file_identity(&canonical_source)?;
+        let live_identity = windows_file_identity(&canonical_live)?;
+        if source_identity == live_identity {
+            return Err("Cannot restore from the active database file".to_string());
         }
     }
 
