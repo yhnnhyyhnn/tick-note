@@ -4,8 +4,6 @@
 
 ### Fixed
 - Restore notes from the recycle bin atomically with their floating-window hidden state, preventing partial restores when the window-state update fails.
-
-### Fixed
 - Record single-instance management-window activation and close-to-tray hide failures in the shared app diagnostics log.
 - Report Windows autostart registry deletion failures instead of falsely confirming that sign-in startup was disabled.
 - Record native note-window position restoration and save-before-hide event delivery failures in the shared app diagnostics log.
