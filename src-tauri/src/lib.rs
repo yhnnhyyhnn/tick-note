@@ -2007,6 +2007,33 @@ mod backup_restore_tests {
     }
 
     #[test]
+    fn backup_restore_preserves_minimal_task_history() {
+        let source = storage::open(Path::new(":memory:")).expect("source schema should initialize");
+        let mut destination = storage::open(Path::new(":memory:")).expect("destination schema should initialize");
+        source.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('history-backup-task', 'Private task title', 10, 10)",
+            [],
+        ).unwrap();
+        source.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = 20, updated_at = 20 WHERE id = 'history-backup-task'",
+            [],
+        ).unwrap();
+
+        restore_database_connection(&source, &mut destination)
+            .expect("backup should restore task history with the database");
+
+        let (history_count, title_columns): (i64, i64) = destination.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM task_state_history WHERE task_id = 'history-backup-task'),
+                (SELECT COUNT(*) FROM pragma_table_info('task_state_history') WHERE name IN ('title', 'description'))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(history_count, 2, "created and completed snapshots should survive backup/restore");
+        assert_eq!(title_columns, 0, "historical analytics must not retain task titles or descriptions");
+    }
+
+    #[test]
     fn backup_restore_migrates_v1_backup_without_mutating_source() {
         let source = rusqlite::Connection::open_in_memory().expect("legacy backup should open");
         source.execute_batch(include_str!("../migrations/0001_initial.sql"))
