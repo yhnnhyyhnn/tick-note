@@ -1846,8 +1846,12 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
 
     let path = std::path::PathBuf::from(source_path);
     if !path.is_file() { return Err("Backup file does not exist".to_string()); }
-    if path == db.1 { return Err("Cannot restore from the active database file".to_string()); }
-    let source = rusqlite::Connection::open(&path).map_err(|e| e.to_string())?;
+    let canonical_source = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
+    let canonical_live = std::fs::canonicalize(&db.1).map_err(|e| e.to_string())?;
+    if canonical_source == canonical_live {
+        return Err("Cannot restore from the active database file".to_string());
+    }
+    let source = rusqlite::Connection::open(&canonical_source).map_err(|e| e.to_string())?;
     let mut destination = db.0.lock().map_err(|e| e.to_string())?;
     restore_database_connection(&source, &mut destination)?;
     drop(destination);
@@ -3485,3 +3489,70 @@ mod atomic_backup_tests {
     }
 }
 
+
+
+#[cfg(test)]
+mod restore_path_safety_tests {
+    use std::path::{Path, PathBuf};
+
+    fn reject_active_database_alias(source: &Path, live: &Path) -> Result<(), String> {
+        let canonical_source = std::fs::canonicalize(source).map_err(|e| e.to_string())?;
+        let canonical_live = std::fs::canonicalize(live).map_err(|e| e.to_string())?;
+        if canonical_source == canonical_live {
+            return Err("Cannot restore from the active database file".to_string());
+        }
+        Ok(())
+    }
+
+    fn unique_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("tick-note-restore-{label}-{}.db", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn direct_active_database_path_is_rejected() {
+        let live = unique_path("direct");
+        std::fs::write(&live, b"live database").unwrap();
+
+        let result = reject_active_database_alias(&live, &live);
+
+        assert_eq!(result.unwrap_err(), "Cannot restore from the active database file");
+        std::fs::remove_file(live).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_active_database_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let live = unique_path("symlink-target");
+        let alias = unique_path("symlink-alias");
+        std::fs::write(&live, b"live database").unwrap();
+        symlink(&live, &alias).unwrap();
+
+        let result = reject_active_database_alias(&alias, &live);
+
+        assert_eq!(result.unwrap_err(), "Cannot restore from the active database file");
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(live).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlink_to_active_database_is_rejected_when_supported() {
+        use std::os::windows::fs::symlink_file;
+
+        let live = unique_path("symlink-target");
+        let alias = unique_path("symlink-alias");
+        std::fs::write(&live, b"live database").unwrap();
+        if symlink_file(&live, &alias).is_err() {
+            std::fs::remove_file(live).unwrap();
+            return;
+        }
+
+        let result = reject_active_database_alias(&alias, &live);
+
+        assert_eq!(result.unwrap_err(), "Cannot restore from the active database file");
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(live).unwrap();
+    }
+}
