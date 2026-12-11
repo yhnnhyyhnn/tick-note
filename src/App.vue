@@ -68,6 +68,7 @@ let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
 let unlistenNavigateSettings: (() => void) | undefined;
 let unlistenReminderStatus: (() => void) | undefined;
+let unlistenNoteRefresh: (() => void) | undefined;
 const selectedTaskId = ref("");
 const editingTaskId = ref("");
 const editTaskTitle = ref("");
@@ -657,6 +658,33 @@ async function loadNoteTasks() {
   try { noteTasks.value = await invoke<TaskItem[]>("list_note_tasks", { noteId }); }
   catch (error) { console.warn("Note checklist is available in the Tauri desktop runtime", error); }
 }
+async function refreshNoteWindowFromDatabase() {
+  if (!isNoteWindow) return;
+  const flushed = await flushPendingNoteSave();
+  if (!flushed) {
+    console.warn("Skipped note refresh because pending edits could not be saved");
+    return;
+  }
+  try {
+    const [windowState, records] = await Promise.all([
+      invoke<{always_on_top:boolean;display_mode:string}>("get_note_window_state", { id: noteId }),
+      invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes")
+    ]);
+    const record = records.find((item) => item.id === noteId);
+    if (!record) return;
+    title.value = record.title;
+    body.value = record.content;
+    noteTheme.value = record.color_theme;
+    noteOpacity.value = record.opacity;
+    noteFontSize.value = record.font_size;
+    pinned.value = windowState.always_on_top;
+    compact.value = windowState.display_mode === "compact";
+    await loadNoteTasks();
+    saved.value = true;
+  } catch (error) {
+    console.warn("Unable to refresh note window from SQLite", error);
+  }
+}
 async function createNoteTask() {
   const taskTitle = newNoteTaskTitle.value.trim();
   if (!taskTitle) return;
@@ -717,21 +745,13 @@ onMounted(async () => {
   }
   if (isNoteWindow) {
     try {
-      const windowState = await invoke<{always_on_top:boolean;display_mode:string}>("get_note_window_state", { id: noteId });
-      pinned.value = windowState.always_on_top;
-      compact.value = windowState.display_mode === "compact";
+      unlistenNoteRefresh = await listen("refresh-note-window", () => {
+        void refreshNoteWindowFromDatabase();
+      });
     } catch (error) {
-      console.warn("Note window state is available in the Tauri desktop runtime", error);
+      console.warn("Note refresh events are available in the Tauri desktop runtime", error);
     }
-    await loadNoteTasks();
-    try {
-      const records = await invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes");
-      const record = records.find((item) => item.id === noteId);
-      if (record) {
-        title.value = record.title; body.value = record.content;
-        noteTheme.value = record.color_theme; noteOpacity.value = record.opacity; noteFontSize.value = record.font_size;
-      }
-    } catch (error) { console.warn("Note loading is available in the Tauri desktop runtime", error); }
+    await refreshNoteWindowFromDatabase();
   }
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
@@ -748,6 +768,7 @@ onBeforeUnmount(() => {
   unlistenNavigateTask?.();
   unlistenNavigateSettings?.();
   unlistenReminderStatus?.();
+  unlistenNoteRefresh?.();
 });
 </script>
 

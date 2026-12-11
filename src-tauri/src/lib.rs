@@ -71,6 +71,9 @@ fn create_note_window(
     };
 
     if let Some(existing) = app.get_webview_window(&label) {
+        // Hidden note webviews keep their Vue state alive. Refresh from SQLite before
+        // showing the existing surface so edits made elsewhere cannot remain stale.
+        existing.emit("refresh-note-window", ()).map_err(|e| e.to_string())?;
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
         return Ok(label);
