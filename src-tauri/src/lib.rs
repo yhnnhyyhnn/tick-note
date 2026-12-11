@@ -2086,20 +2086,34 @@ fn persist_note_window(window: &tauri::Window) -> Result<(), String> {
     )
 }
 
-fn restore_note_windows(app: &AppHandle) {
+fn list_visible_note_window_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, String> {
+    let mut statement = connection.prepare(
+        "SELECT n.id FROM notes n JOIN note_windows w ON w.note_id = n.id WHERE n.deleted_at IS NULL AND n.archived_at IS NULL AND w.is_hidden = 0 ORDER BY n.created_at"
+    ).map_err(|error| format!("Failed to prepare startup note restore query: {error}"))?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("Failed to query startup note restore list: {error}"))?;
+    let mut note_ids = Vec::new();
+    for row in rows {
+        note_ids.push(row.map_err(|error| format!("Failed to read startup note restore row: {error}"))?);
+    }
+    Ok(note_ids)
+}
+
+fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
     let note_ids = {
         let state = app.state::<storage::DbState>();
-        let Ok(connection) = state.0.lock() else { return; };
-        let Ok(mut statement) = connection.prepare(
-            "SELECT n.id FROM notes n JOIN note_windows w ON w.note_id = n.id WHERE n.deleted_at IS NULL AND n.archived_at IS NULL AND w.is_hidden = 0 ORDER BY n.created_at"
-        ) else { return; };
-        let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else { return; };
-        rows.filter_map(Result::ok).collect::<Vec<_>>()
+        let connection = state.0.lock()
+            .map_err(|error| format!("Failed to lock database for startup note restore: {error}"))?;
+        list_visible_note_window_ids(&connection)?
     };
     for note_id in note_ids {
         let state = app.state::<storage::DbState>();
-        let _ = create_note_window(app.clone(), state, Some(note_id));
+        if let Err(error) = create_note_window(app.clone(), state, Some(note_id.clone())) {
+            // One damaged/unavailable note must not prevent other visible notes from restoring.
+            eprintln!("Tick Note: failed to restore note window {note_id}: {error}");
+        }
     }
+    Ok(())
 }
 
 fn show_tasks_center(app: AppHandle) -> Result<(), String> {
@@ -2280,7 +2294,9 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            restore_note_windows(app.handle());
+            if let Err(error) = restore_note_windows(app.handle()) {
+                eprintln!("Tick Note: startup note-window restore failed: {error}");
+            }
             if std::env::args().any(|arg| arg == "--background") {
                 if let Some(manager) = app.get_webview_window("manager") {
                     let _ = manager.hide();
@@ -3844,6 +3860,30 @@ mod restore_path_safety_tests {
         let error = super::persist_note_window_visible(&connection, "note-1").unwrap_err();
 
         assert!(error.contains("Failed to persist note-window visibility"));
+    }
+
+    #[test]
+    fn startup_note_restore_query_returns_only_active_visible_notes() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, deleted_at INTEGER, archived_at INTEGER, created_at INTEGER);
+             CREATE TABLE note_windows (note_id TEXT PRIMARY KEY, is_hidden INTEGER NOT NULL);
+             INSERT INTO notes VALUES ('visible', NULL, NULL, 1), ('hidden', NULL, NULL, 2), ('deleted', 3, NULL, 3), ('archived', NULL, 4, 4);
+             INSERT INTO note_windows VALUES ('visible', 0), ('hidden', 1), ('deleted', 0), ('archived', 0);"
+        ).unwrap();
+
+        let ids = super::list_visible_note_window_ids(&connection).unwrap();
+
+        assert_eq!(ids, vec!["visible".to_string()]);
+    }
+
+    #[test]
+    fn startup_note_restore_query_reports_database_errors() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+
+        let error = super::list_visible_note_window_ids(&connection).unwrap_err();
+
+        assert!(error.contains("Failed to prepare startup note restore query"));
     }
 
 }
