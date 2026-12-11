@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Keep note windows visible and report an error when persisting their hidden state fails; avoid closing the surface as a fallback.
+
+### Fixed
 - Preserve an existing backup until its replacement has been created and integrity-checked; use a same-directory temporary file and rollback-safe rename.
 
 ### Improved
