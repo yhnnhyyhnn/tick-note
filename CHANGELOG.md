@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Keep note pin and compact controls consistent with persisted preferences when a database update fails.
+
+### Fixed
 - Keep note windows visible and report an error when persisting their hidden state fails; avoid closing the surface as a fallback.
 
 ### Fixed
