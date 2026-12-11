@@ -1045,17 +1045,23 @@ fn create_snooze_execution(
         return Err("Unsupported snooze interval".to_string());
     }
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let (reminder_id, delivery_status, enabled, task_status, deleted_at): (String, String, bool, String, Option<i64>) =
+    let (reminder_id, delivery_status, enabled, recurrence_rule, task_status, deleted_at): (String, String, bool, Option<String>, String, Option<i64>) =
         tx.query_row(
-            "SELECT e.reminder_id, e.delivery_status, r.is_enabled, t.status, t.deleted_at
+            "SELECT e.reminder_id, e.delivery_status, r.is_enabled, r.recurrence_rule, t.status, t.deleted_at
              FROM reminder_executions e
              JOIN reminders r ON r.id = e.reminder_id
              JOIN tasks t ON t.id = r.task_id
              WHERE e.id = ?1",
             params![source_execution_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         ).map_err(|_| "Reminder occurrence not found".to_string())?;
-    if !enabled || deleted_at.is_some() || !["todo", "in_progress"].contains(&task_status.as_str()) {
+    // One-shot reminders are automatically disabled after their sole occurrence fires.
+    // Their delivered/pending occurrence may still be snoozed; disabled recurring
+    // reminders represent an explicit pause and must remain ineligible.
+    if (!enabled && recurrence_rule.is_some())
+        || deleted_at.is_some()
+        || !["todo", "in_progress"].contains(&task_status.as_str())
+    {
         return Err("Snooze is unavailable for paused reminders or inactive tasks".to_string());
     }
     if delivery_status == "skipped" {
@@ -1248,7 +1254,10 @@ fn start_reminder_scheduler(app: AppHandle) {
                      WHERE e.delivery_status = 'pending' AND s.attempt_count < 3
                        AND s.next_attempt_at IS NOT NULL AND s.next_attempt_at <= ?1
                        AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL
-                       AND (snooze.id IS NULL OR (snooze.status = 'pending' AND r.is_enabled = 1))
+                       AND (snooze.id IS NULL OR (
+                           snooze.status = 'pending'
+                           AND (r.is_enabled = 1 OR r.recurrence_rule IS NULL)
+                       ))
                      ORDER BY s.next_attempt_at LIMIT 100"
                 ) {
                     Ok(mut statement) => statement.query_map(params![now], |row| Ok((
@@ -2179,6 +2188,38 @@ mod reminder_snooze_tests {
         let paused = create_snooze_execution(&mut connection, "source-1", 5, 2_000)
             .expect_err("paused reminder cannot be snoozed");
         assert!(paused.contains("paused reminders"));
+    }
+
+    #[test]
+    fn one_shot_occurrence_can_be_snoozed_after_parent_reminder_auto_disables() {
+        let mut connection = seeded_database();
+        connection.execute(
+            "UPDATE reminders SET recurrence_rule = NULL, is_enabled = 0, next_fire_at = NULL WHERE id = 'reminder-1'",
+            [],
+        ).expect("one-shot reminder should be disabled after firing");
+
+        create_snooze_execution(&mut connection, "source-1", 15, 2_000)
+            .expect("a fired one-shot occurrence should remain snoozable");
+        let (status, scheduled_at): (String, i64) = connection.query_row(
+            "SELECT s.status, s.scheduled_at FROM reminder_snoozes s
+             WHERE s.source_execution_id = 'source-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("one-shot snooze should be persisted");
+        assert_eq!(status, "pending");
+        assert_eq!(scheduled_at, 2_900);
+
+        let eligible: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_executions e
+             JOIN reminder_snoozes snooze ON snooze.snoozed_execution_id = e.id
+             JOIN reminders r ON r.id = e.reminder_id
+             JOIN tasks t ON t.id = r.task_id
+             WHERE e.delivery_status = 'pending'
+               AND t.status IN ('todo', 'in_progress') AND t.deleted_at IS NULL
+               AND snooze.status = 'pending'
+               AND (r.is_enabled = 1 OR r.recurrence_rule IS NULL)",
+            [], |row| row.get(0),
+        ).expect("one-shot snooze should pass scheduler eligibility");
+        assert_eq!(eligible, 1);
     }
 
     #[test]
