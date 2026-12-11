@@ -2180,6 +2180,14 @@ fn get_autostart_enabled() -> Result<bool, String> {
 #[tauri::command]
 fn get_autostart_enabled() -> Result<bool, String> { Ok(false) }
 
+fn handle_autostart_delete_result(result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Failed to remove Tick Note startup entry: {error}")),
+    }
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
@@ -2191,7 +2199,7 @@ fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         let command = format!("\"{}\" --background", executable.display());
         key.set_value("Tick Note", &command).map_err(|e| e.to_string())?;
     } else {
-        let _ = key.delete_value("Tick Note");
+        handle_autostart_delete_result(key.delete_value("Tick Note"))?;
     }
     Ok(())
 }
