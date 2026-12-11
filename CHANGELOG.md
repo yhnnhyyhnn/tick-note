@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Report startup note-window restore failures and continue restoring other visible notes instead of silently dropping failures.
+
+### Fixed
 - Keep tray bulk-show visibility consistent with SQLite: only persist visible state after native show succeeds, and roll back to hidden if persistence fails.
 
 ### Fixed
