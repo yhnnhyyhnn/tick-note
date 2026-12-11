@@ -2074,8 +2074,13 @@ fn ensure_restore_source_is_not_live_database(
     Ok(canonical_source)
 }
 
+#[derive(Serialize)]
+struct BackupRestoreResult {
+    warnings: Vec<String>,
+}
+
 #[tauri::command]
-fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<(), String> {
+fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<BackupRestoreResult, String> {
     let note_windows: Vec<_> = app.webview_windows().into_values()
         .filter(|window| window.label().starts_with("note-"))
         .collect();
@@ -2103,13 +2108,15 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
     if let Err(error) = restore_note_windows(&app) {
         recovery_failures.push(("note-window recreation".to_string(), error));
     }
-    if !recovery_failures.is_empty() {
-        return Err(format!(
-            "备份数据已成功恢复，但便签窗口清理/重建过程中发生错误：{}",
+    let warnings = if recovery_failures.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!(
+            "便签窗口清理/重建过程中发生错误：{}",
             format_note_window_recovery_failures(&recovery_failures),
-        ));
-    }
-    Ok(())
+        )]
+    };
+    Ok(BackupRestoreResult { warnings })
 }
 
 #[cfg(windows)]
