@@ -2255,6 +2255,45 @@ mod backup_restore_tests {
     }
 
     #[test]
+    fn backup_restore_migrates_v5_note_window_geometry_to_v6_without_mutating_source() {
+        let source = rusqlite::Connection::open_in_memory().expect("legacy backup should open");
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_reminder_delivery_state.sql"),
+            include_str!("../migrations/0003_reminder_snooze.sql"),
+            include_str!("../migrations/0004_note_categories_tags.sql"),
+            include_str!("../migrations/0005_task_state_history.sql"),
+        ] {
+            source.execute_batch(migration).expect("v5 backup schema should initialize");
+        }
+        source.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('v5-note', 'V5 note', 1, 1)",
+            [],
+        ).unwrap();
+        source.execute(
+            "INSERT INTO note_windows (id, note_id, x, y, width, height, monitor_id, updated_at) VALUES ('v5-window', 'v5-note', -1200, 80, 360, 300, 'DISPLAY2', 1)",
+            [],
+        ).unwrap();
+        let mut destination = storage::open(Path::new(":memory:"))
+            .expect("current destination schema should initialize");
+
+        restore_database_connection(&source, &mut destination)
+            .expect("v5 backup should migrate and restore");
+
+        let geometry: (Option<f64>, Option<f64>, f64, f64, Option<String>, f64) =
+            destination.query_row(
+                "SELECT x, y, width, height, monitor_id, scale_factor FROM note_windows WHERE note_id = 'v5-note'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            ).unwrap();
+        let source_version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let destination_version: i64 = destination.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(geometry, (Some(-1200.0), Some(80.0), 360.0, 300.0, Some("DISPLAY2".to_string()), 1.0));
+        assert_eq!(source_version, 5, "the original backup must remain unchanged");
+        assert_eq!(destination_version, storage::CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
     fn backup_restore_rejects_unsupported_schema_version_without_mutating_destination() {
         let source = storage::open(Path::new(":memory:")).expect("source schema should initialize");
         let mut destination = storage::open(Path::new(":memory:")).expect("destination schema should initialize");
