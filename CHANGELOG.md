@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Allow snoozing a fired one-shot reminder even though its parent schedule is automatically disabled; paused recurring reminders remain ineligible.
+
+
 本文件记录开发过程中的用户可见变化。当前条目属于 0.1.0 开发基线，不表示该版本已正式发布。
 
 ## 0.1.0 — Unreleased
