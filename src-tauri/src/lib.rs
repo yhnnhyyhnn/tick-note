@@ -1487,7 +1487,7 @@ fn reminder_task_eligibility_predicate(table_alias: &str) -> String {
 
 fn due_reminder_query() -> String {
     format!(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)
+        "SELECT r.id, r.next_fire_at, r.recurrence_rule, r.trigger_at, COALESCE(r.lead_minutes, 0)
          FROM reminders r JOIN tasks t ON t.id = r.task_id
          WHERE r.is_enabled = 1 AND r.next_fire_at IS NOT NULL AND r.next_fire_at <= ?1
            AND {}",
@@ -1543,21 +1543,20 @@ fn collect_due_reminder_notices(
     let due_items = {
         let mut statement = tx.prepare(&due_query)
             .map_err(|error| format!("Could not prepare due reminder query: {error}"))?;
-        statement.query_map(params![now], |row| Ok((
+        let rows = statement.query_map(params![now], |row| Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?,
             row.get::<_, i64>(3)?,
-            row.get::<_, Option<String>>(4)?,
-            row.get::<_, i64>(5)?,
-            row.get::<_, i64>(6)?,
+            row.get::<_, i64>(4)?,
         )))
             .map_err(|error| format!("Could not query due reminders: {error}"))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| format!("Could not decode a due reminder row: {error}"))?
+            .map_err(|error| format!("Could not decode a due reminder row: {error}"))?;
+        rows
     };
 
-    for (reminder_id, _task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
+    for (reminder_id, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
         let occurrence_key = scheduled_at.to_string();
         let execution_id = uuid::Uuid::new_v4().to_string();
         let inserted = tx.execute(
@@ -1604,7 +1603,7 @@ fn collect_due_reminder_notices(
     let ready = {
         let mut statement = tx.prepare(&ready_query)
             .map_err(|error| format!("Could not prepare ready reminder query: {error}"))?;
-        statement.query_map(params![now], |row| Ok((
+        let rows = statement.query_map(params![now], |row| Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
@@ -1614,7 +1613,8 @@ fn collect_due_reminder_notices(
         )))
             .map_err(|error| format!("Could not query ready reminders: {error}"))?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| format!("Could not decode a ready reminder row: {error}"))?
+            .map_err(|error| format!("Could not decode a ready reminder row: {error}"))?;
+        rows
     };
 
     let mut notices = Vec::with_capacity(ready.len());
