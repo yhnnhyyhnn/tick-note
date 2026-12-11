@@ -2704,3 +2704,97 @@ mod historical_task_analytics_tests {
         }).collect()).is_err());
     }
 }
+
+
+#[cfg(test)]
+mod note_window_monitor_restore_tests {
+    use super::{
+        clamp_window_axis, resolve_saved_note_window_position, NoteMonitorWorkArea,
+    };
+
+    fn monitor(
+        id: &str, x: f64, y: f64, width: f64, height: f64, scale_factor: f64, is_primary: bool,
+    ) -> NoteMonitorWorkArea {
+        NoteMonitorWorkArea {
+            id: Some(id.to_string()),
+            x, y, width, height, scale_factor, is_primary,
+        }
+    }
+
+    #[test]
+    fn preserves_negative_coordinates_when_the_original_left_monitor_is_connected() {
+        let monitors = vec![
+            monitor("DISPLAY2", -1920.0, 0.0, 1920.0, 1040.0, 1.0, false),
+            monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.0, true),
+        ];
+        let position = resolve_saved_note_window_position(
+            Some(-1800.0), Some(100.0), 360.0, 300.0,
+            Some("DISPLAY2"), 1.0, &monitors,
+        ).unwrap();
+        assert_eq!(position, (-1800.0, 100.0));
+    }
+
+    #[test]
+    fn removed_monitor_rehomes_the_window_to_the_primary_work_area() {
+        let monitors = vec![monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.0, true)];
+        let position = resolve_saved_note_window_position(
+            Some(-1800.0), Some(100.0), 360.0, 300.0,
+            Some("DISPLAY2"), 1.25, &monitors,
+        ).unwrap();
+        assert_eq!(position, (780.0, 370.0));
+    }
+
+    #[test]
+    fn partially_visible_saved_window_is_clamped_back_inside_work_area() {
+        let monitors = vec![monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.0, true)];
+        let position = resolve_saved_note_window_position(
+            Some(1850.0), Some(900.0), 360.0, 300.0,
+            Some("DISPLAY1"), 1.0, &monitors,
+        ).unwrap();
+        assert_eq!(position, (1560.0, 740.0));
+    }
+
+    #[test]
+    fn mixed_dpi_restore_converts_saved_logical_coordinates_using_saved_scale() {
+        let monitors = vec![
+            monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1080.0, 1.0, true),
+            monitor("DISPLAY2", 1920.0, 0.0, 2560.0, 1440.0, 1.25, false),
+        ];
+        let position = resolve_saved_note_window_position(
+            Some(1400.0), Some(100.0), 360.0, 300.0,
+            Some("DISPLAY2"), 1.5, &monitors,
+        ).unwrap();
+        assert_eq!(position, (1680.0, 120.0));
+    }
+
+    #[test]
+    fn legacy_position_without_monitor_id_uses_the_connected_monitor_with_most_overlap() {
+        let monitors = vec![
+            monitor("DISPLAY2", -1920.0, 0.0, 1920.0, 1040.0, 1.0, false),
+            monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.5, true),
+        ];
+        let position = resolve_saved_note_window_position(
+            Some(-1800.0), Some(100.0), 360.0, 300.0,
+            None, 1.0, &monitors,
+        ).unwrap();
+        assert_eq!(position, (-1800.0, 100.0));
+    }
+
+    #[test]
+    fn oversized_window_keeps_a_minimum_visible_strip() {
+        let origin = clamp_window_axis(-1000.0, 500.0, 0.0, 100.0);
+        assert_eq!(origin, -420.0);
+        assert_eq!(origin + 500.0, 80.0);
+    }
+
+    #[test]
+    fn no_connected_monitor_leaves_saved_position_unmodified_for_native_fallback() {
+        assert_eq!(
+            resolve_saved_note_window_position(
+                Some(10.0), Some(20.0), 360.0, 300.0,
+                Some("DISPLAY1"), 1.0, &[],
+            ),
+            None,
+        );
+    }
+}
