@@ -24,5 +24,5 @@ tauri-plugin-single-instance = "2"
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 tauri-plugin-global-shortcut = "2.4.1"
-tauri-plugin-notification = "2.5.0"
+tauri-plugin-notification = "2.6.0"
 chrono = { version = "0.4", features = ["clock"] }
