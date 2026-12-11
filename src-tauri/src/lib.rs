@@ -2019,23 +2019,71 @@ fn hide_current_window(
     Ok(())
 }
 
-fn persist_note_window(window: &tauri::Window) {
-    let Some(note_id) = window.label().strip_prefix("note-") else { return; };
-    let current_monitor = window.current_monitor().ok().flatten();
-    let scale = current_monitor.as_ref().map(|monitor| monitor.scale_factor())
-        .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
-    let monitor_id = current_monitor.as_ref().and_then(|monitor| monitor.name().cloned());
-    let position = window.outer_position().ok().map(|p| p.to_logical::<f64>(scale));
-    let size = window.outer_size().ok().map(|s| s.to_logical::<f64>(scale));
-    let (x, y) = position.map(|p| (Some(p.x), Some(p.y))).unwrap_or((None, None));
-    let (width, height) = size.map(|s| (s.width, s.height)).unwrap_or((360.0, 300.0));
-    let state = window.state::<storage::DbState>();
-    if let Ok(connection) = state.0.lock() {
-        let _ = connection.execute(
-            "UPDATE note_windows SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5, monitor_id = ?6, scale_factor = ?7 WHERE note_id = ?8",
-            params![x, y, width, height, now_unix(), monitor_id, scale, note_id],
-        );
+fn validate_note_window_geometry(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale_factor: f64,
+) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite()
+        || !width.is_finite() || !height.is_finite()
+        || width <= 0.0 || height <= 0.0
+        || !scale_factor.is_finite() || scale_factor <= 0.0
+    {
+        return Err("Refusing to persist invalid note-window geometry".to_string());
+    }
+    Ok(())
+}
+
+fn save_note_window_geometry(
+    connection: &rusqlite::Connection,
+    note_id: &str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    monitor_id: Option<&str>,
+    scale_factor: f64,
+) -> Result<(), String> {
+    validate_note_window_geometry(x, y, width, height, scale_factor)?;
+    let changed = connection.execute(
+        "UPDATE note_windows SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5, monitor_id = ?6, scale_factor = ?7 WHERE note_id = ?8",
+        params![x, y, width, height, now_unix(), monitor_id, scale_factor, note_id],
+    ).map_err(|error| format!("Failed to persist note-window geometry: {error}"))?;
+    if changed != 1 {
+        return Err(format!("Cannot persist geometry: note-window state for {note_id} was not found"));
+    }
+    Ok(())
+}
+
+fn persist_note_window(window: &tauri::Window) -> Result<(), String> {
+    let Some(note_id) = window.label().strip_prefix("note-") else { return Ok(()); };
+    let current_monitor = window.current_monitor().map_err(|error| error.to_string())?;
+    let scale = match current_monitor.as_ref() {
+        Some(monitor) => monitor.scale_factor(),
+        None => window.scale_factor().map_err(|error| error.to_string())?,
     };
+    let monitor_id = current_monitor.as_ref().and_then(|monitor| monitor.name().cloned());
+    // A move/resize event must never replace a valid saved snapshot with defaults or
+    // NULLs. Read the complete geometry first, then validate and persist it atomically.
+    let position = window.outer_position().map_err(|error| error.to_string())?
+        .to_logical::<f64>(scale);
+    let size = window.outer_size().map_err(|error| error.to_string())?
+        .to_logical::<f64>(scale);
+    validate_note_window_geometry(position.x, position.y, size.width, size.height, scale)?;
+    let state = window.state::<storage::DbState>();
+    let connection = state.0.lock().map_err(|error| format!("Failed to lock database for note-window geometry: {error}"))?;
+    save_note_window_geometry(
+        &connection,
+        note_id,
+        position.x,
+        position.y,
+        size.width,
+        size.height,
+        monitor_id.as_deref(),
+        scale,
+    )
 }
 
 fn restore_note_windows(app: &AppHandle) {
@@ -2270,12 +2318,18 @@ pub fn run() {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
-                        persist_note_window(window);
+                        if let Err(error) = persist_note_window(window) {
+                            eprintln!("Tick Note: {error}");
+                        }
                         // Native close (for example Alt+F4) must use the same awaited
                         // save path as the note toolbar and tray bulk-hide action.
                         let _ = window.emit("request-hide-note-window", ());
                     }
-                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => persist_note_window(window),
+                    WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                        if let Err(error) = persist_note_window(window) {
+                            eprintln!("Tick Note: {error}");
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3673,4 +3727,66 @@ mod restore_path_safety_tests {
         std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(live).unwrap();
     }
+    #[test]
+    fn invalid_note_window_geometry_is_rejected_without_overwriting_saved_values() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE note_windows (
+                note_id TEXT PRIMARY KEY, x REAL, y REAL, width REAL, height REAL,
+                updated_at INTEGER, monitor_id TEXT, scale_factor REAL
+            );
+            INSERT INTO note_windows VALUES ('note-1', 120.0, 240.0, 400.0, 320.0, 1, 'DISPLAY1', 1.5);"
+        ).unwrap();
+
+        let result = super::save_note_window_geometry(
+            &connection, "note-1", f64::NAN, 240.0, 500.0, 350.0, Some("DISPLAY2"), 2.0,
+        );
+
+        assert!(result.is_err());
+        let saved: (f64, f64, f64, f64, Option<String>, f64) = connection.query_row(
+            "SELECT x, y, width, height, monitor_id, scale_factor FROM note_windows WHERE note_id = 'note-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).unwrap();
+        assert_eq!(saved, (120.0, 240.0, 400.0, 320.0, Some("DISPLAY1".to_string()), 1.5));
+    }
+
+    #[test]
+    fn note_window_geometry_persistence_reports_missing_rows() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE note_windows (
+                note_id TEXT PRIMARY KEY, x REAL, y REAL, width REAL, height REAL,
+                updated_at INTEGER, monitor_id TEXT, scale_factor REAL
+            );"
+        ).unwrap();
+
+        let result = super::save_note_window_geometry(
+            &connection, "missing", 10.0, 20.0, 400.0, 300.0, None, 1.0,
+        );
+
+        assert!(result.unwrap_err().contains("was not found"));
+    }
+
+    #[test]
+    fn note_window_geometry_persists_complete_valid_snapshot() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE note_windows (
+                note_id TEXT PRIMARY KEY, x REAL, y REAL, width REAL, height REAL,
+                updated_at INTEGER, monitor_id TEXT, scale_factor REAL
+            );
+            INSERT INTO note_windows VALUES ('note-1', 1.0, 2.0, 300.0, 200.0, 1, NULL, 1.0);"
+        ).unwrap();
+
+        super::save_note_window_geometry(
+            &connection, "note-1", -120.0, 80.0, 640.0, 480.0, Some("DISPLAY2"), 1.5,
+        ).unwrap();
+
+        let saved: (f64, f64, f64, f64, Option<String>, f64) = connection.query_row(
+            "SELECT x, y, width, height, monitor_id, scale_factor FROM note_windows WHERE note_id = 'note-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).unwrap();
+        assert_eq!(saved, (-120.0, 80.0, 640.0, 480.0, Some("DISPLAY2".to_string()), 1.5));
+    }
+
 }
