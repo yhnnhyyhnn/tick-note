@@ -4463,3 +4463,27 @@ mod app_diagnostic_log_tests {
         std::fs::remove_dir_all(directory).expect("temporary directory should be removed");
     }
 }
+
+
+#[cfg(test)]
+mod autostart_registry_error_tests {
+    use super::handle_autostart_delete_result;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn deleting_missing_autostart_value_is_idempotent_success() {
+        assert!(handle_autostart_delete_result(Err(Error::from(ErrorKind::NotFound))).is_ok());
+    }
+
+    #[test]
+    fn deleting_autostart_value_propagates_permission_errors() {
+        let result = handle_autostart_delete_result(Err(Error::from(ErrorKind::PermissionDenied)));
+        let error = result.expect_err("permission failure must be reported");
+        assert!(error.contains("Failed to remove Tick Note startup entry"));
+    }
+
+    #[test]
+    fn successful_autostart_value_deletion_remains_successful() {
+        assert!(handle_autostart_delete_result(Ok(())).is_ok());
+    }
+}
