@@ -1,15 +1,13 @@
 name: CI
 
-concurrency:
-  group: tick-note-ci-${{ github.ref }}
-  # Cancel superseded pull-request checks, but never interrupt a main-branch release build.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
+# Full validation is dispatched by batch-ci.yml after five merged PRs.
+# It can also be started manually from the Actions tab when an urgent check is needed.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: tick-note-ci-main
+  cancel-in-progress: false
 
 jobs:
   frontend:
