@@ -1600,6 +1600,40 @@ fn collect_due_reminder_notices(
     Ok(notices)
 }
 
+fn log_reminder_scheduler_error(app: &AppHandle, message: &str) {
+    use std::io::Write;
+
+    let log_dir = match app.path().app_data_dir() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Could not resolve Tick Note app data directory for scheduler diagnostics: {error}; original error: {message}");
+            return;
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(&log_dir) {
+        eprintln!("Could not create Tick Note scheduler diagnostic directory: {error}; original error: {message}");
+        return;
+    }
+
+    let log_path = log_dir.join("reminder-scheduler.log");
+    if std::fs::metadata(&log_path).map(|metadata| metadata.len() > 1_048_576).unwrap_or(false) {
+        let rotated_path = log_dir.join("reminder-scheduler.log.1");
+        let _ = std::fs::remove_file(&rotated_path);
+        if let Err(error) = std::fs::rename(&log_path, &rotated_path) {
+            eprintln!("Could not rotate Tick Note scheduler diagnostics: {error}; original error: {message}");
+        }
+    }
+
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .and_then(|mut file| writeln!(file, "{} {}", now_unix(), message));
+    if let Err(error) = result {
+        eprintln!("Could not write Tick Note scheduler diagnostics: {error}; original error: {message}");
+    }
+}
+
 fn start_reminder_scheduler(app: AppHandle) {
     std::thread::spawn(move || loop {
         let state = app.state::<storage::DbState>();
@@ -1607,12 +1641,12 @@ fn start_reminder_scheduler(app: AppHandle) {
             Ok(mut connection) => match collect_due_reminder_notices(&mut connection, now_unix()) {
                 Ok(notices) => notices,
                 Err(error) => {
-                    eprintln!("Tick Note reminder scheduler database transition failed: {error}");
+                    log_reminder_scheduler_error(&app, &format!("Database transition failed: {error}"));
                     Vec::new()
                 }
             },
             Err(error) => {
-                eprintln!("Tick Note reminder scheduler could not lock the database: {error}");
+                log_reminder_scheduler_error(&app, &format!("Could not lock database: {error}"));
                 Vec::new()
             }
         };
