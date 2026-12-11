@@ -18,7 +18,7 @@
 - Keep note windows visible and report an error when persisting their hidden state fails; avoid closing the surface as a fallback.
 
 ### Fixed
-- Preserve an existing backup until its replacement has been created and integrity-checked; use a same-directory temporary file and rollback-safe rename.
+- Replace verified backup files atomically on the same volume, keeping the previous backup at its destination if the replacement operation fails.
 
 ### Improved
 - Explain skipped/cancelled reminder deliveries in the management center instead of leaving the latest delivery state blank.
