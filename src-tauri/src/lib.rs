@@ -1,7 +1,7 @@
 mod storage;
 
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -765,6 +765,113 @@ fn get_dashboard_stats(db: State<'_, storage::DbState>) -> Result<DashboardStats
             overdue: row.get(3)?, completed_this_week: row.get(4)?,
         }),
     ).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct HistoricalAnalyticsDay {
+    start: i64,
+    end: i64,
+}
+
+#[derive(Serialize)]
+struct HistoricalAnalyticsPoint {
+    start: i64,
+    end: i64,
+    completed_count: Option<i64>,
+    overdue_count: Option<i64>,
+    is_partial: bool,
+}
+
+#[derive(Serialize)]
+struct HistoricalAnalytics {
+    tracking_started_at: i64,
+    points: Vec<HistoricalAnalyticsPoint>,
+}
+
+fn query_historical_task_analytics(
+    connection: &rusqlite::Connection,
+    days: Vec<HistoricalAnalyticsDay>,
+) -> Result<HistoricalAnalytics, String> {
+    if days.len() > 31 {
+        return Err("At most 31 analytics days can be requested".to_string());
+    }
+    if days.iter().any(|day| day.end <= day.start) {
+        return Err("Analytics day boundaries must be increasing".to_string());
+    }
+
+    let tracking_started_at: i64 = connection.query_row(
+        "SELECT CAST(value AS INTEGER) FROM task_history_metadata WHERE key = 'tracking_started_at'",
+        [],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+
+    let mut points = Vec::with_capacity(days.len());
+    for day in days {
+        if day.end <= tracking_started_at {
+            points.push(HistoricalAnalyticsPoint {
+                start: day.start,
+                end: day.end,
+                completed_count: None,
+                overdue_count: None,
+                is_partial: false,
+            });
+            continue;
+        }
+
+        let effective_start = day.start.max(tracking_started_at);
+        let completed_count: i64 = connection.query_row(
+            "WITH ordered AS (
+                SELECT task_id, event_type, status, occurred_at,
+                    LAG(status) OVER (PARTITION BY task_id ORDER BY occurred_at, sequence) AS previous_status
+                FROM task_state_history
+                WHERE occurred_at < ?1
+            )
+            SELECT COUNT(*) FROM ordered
+            WHERE occurred_at >= ?2
+              AND event_type <> 'baseline'
+              AND status = 'completed'
+              AND (previous_status IS NULL OR previous_status <> 'completed')",
+            params![day.end, effective_start],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+
+        let overdue_count: i64 = connection.query_row(
+            "WITH latest AS (
+                SELECT status, due_at, deleted_at, archived_at,
+                    ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY occurred_at DESC, sequence DESC) AS row_number
+                FROM task_state_history
+                WHERE occurred_at < ?1
+            )
+            SELECT COUNT(*) FROM latest
+            WHERE row_number = 1
+              AND status IN ('todo', 'in_progress')
+              AND due_at IS NOT NULL
+              AND due_at < ?1
+              AND deleted_at IS NULL
+              AND archived_at IS NULL",
+            params![day.end],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+
+        points.push(HistoricalAnalyticsPoint {
+            start: day.start,
+            end: day.end,
+            completed_count: Some(completed_count),
+            overdue_count: Some(overdue_count),
+            is_partial: day.start < tracking_started_at,
+        });
+    }
+
+    Ok(HistoricalAnalytics { tracking_started_at, points })
+}
+
+#[tauri::command]
+fn get_historical_task_analytics(
+    db: State<'_, storage::DbState>,
+    days: Vec<HistoricalAnalyticsDay>,
+) -> Result<HistoricalAnalytics, String> {
+    let connection = db.0.lock().map_err(|error| error.to_string())?;
+    query_historical_task_analytics(&connection, days)
 }
 
 #[derive(Serialize, Clone)]
@@ -1643,6 +1750,7 @@ pub fn run() {
             snooze_reminder_occurrence,
             close_current_window,
             get_dashboard_stats,
+            get_historical_task_analytics,
             create_reminder,
             list_reminders,
             set_reminder_enabled,
@@ -1896,6 +2004,33 @@ mod backup_restore_tests {
         ).expect("old row count should be readable");
         assert_eq!(restored_title, "From backup");
         assert_eq!(old_rows, 0, "restore must replace pre-existing destination data");
+    }
+
+    #[test]
+    fn backup_restore_preserves_minimal_task_history() {
+        let source = storage::open(Path::new(":memory:")).expect("source schema should initialize");
+        let mut destination = storage::open(Path::new(":memory:")).expect("destination schema should initialize");
+        source.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('history-backup-task', 'Private task title', 10, 10)",
+            [],
+        ).unwrap();
+        source.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = 20, updated_at = 20 WHERE id = 'history-backup-task'",
+            [],
+        ).unwrap();
+
+        restore_database_connection(&source, &mut destination)
+            .expect("backup should restore task history with the database");
+
+        let (history_count, title_columns): (i64, i64) = destination.query_row(
+            "SELECT
+                (SELECT COUNT(*) FROM task_state_history WHERE task_id = 'history-backup-task'),
+                (SELECT COUNT(*) FROM pragma_table_info('task_state_history') WHERE name IN ('title', 'description'))",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(history_count, 2, "created and completed snapshots should survive backup/restore");
+        assert_eq!(title_columns, 0, "historical analytics must not retain task titles or descriptions");
     }
 
     #[test]
@@ -2260,5 +2395,92 @@ mod notification_activation_tests {
         for id in ["completed-task", "cancelled-task", "deleted-task", "archived-task", "missing-task"] {
             assert!(!task_can_receive_reminder_navigation(&connection, id).unwrap(), "{id} must not be navigable from a stale reminder");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod historical_task_analytics_tests {
+    use super::{query_historical_task_analytics, HistoricalAnalyticsDay};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn historical_metrics_count_completion_transitions_and_as_of_overdue_state() {
+        let connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        let tracking_started_at: i64 = connection.query_row(
+            "SELECT CAST(value AS INTEGER) FROM task_history_metadata WHERE key = 'tracking_started_at'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('repeat-completion', 'Repeat completion', 'todo', ?1, ?2, ?2)",
+            params![tracking_started_at - 1, tracking_started_at + 1],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('restored-overdue', 'Restored overdue', 'todo', ?1, ?2, ?2)",
+            params![tracking_started_at - 1, tracking_started_at + 1],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('archived-overdue', 'Archived overdue', 'todo', ?1, ?2, ?2)",
+            params![tracking_started_at - 1, tracking_started_at + 1],
+        ).unwrap();
+
+        connection.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1 WHERE id = 'repeat-completion'",
+            params![tracking_started_at + 20],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET status = 'todo', completed_at = NULL, updated_at = ?1 WHERE id = 'repeat-completion'",
+            params![tracking_started_at + 30],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1 WHERE id = 'repeat-completion'",
+            params![tracking_started_at + 40],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = 'restored-overdue'",
+            params![tracking_started_at + 50],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET archived_at = ?1, updated_at = ?1 WHERE id = 'archived-overdue'",
+            params![tracking_started_at + 60],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = 'restored-overdue'",
+            params![tracking_started_at + 70],
+        ).unwrap();
+
+        let result = query_historical_task_analytics(&connection, vec![
+            HistoricalAnalyticsDay {
+                start: tracking_started_at - 100,
+                end: tracking_started_at - 1,
+            },
+            HistoricalAnalyticsDay {
+                start: tracking_started_at - 100,
+                end: tracking_started_at + 100,
+            },
+        ]).expect("historical analytics should query successfully");
+
+        assert_eq!(result.tracking_started_at, tracking_started_at);
+        assert_eq!(result.points[0].completed_count, None);
+        assert_eq!(result.points[0].overdue_count, None);
+        assert_eq!(result.points[0].is_partial, false);
+        assert_eq!(result.points[1].completed_count, Some(2), "re-completion after reopening is a second completion event");
+        assert_eq!(result.points[1].overdue_count, Some(1), "restored overdue tasks count, archived tasks do not");
+        assert_eq!(result.points[1].is_partial, true, "the first tracked calendar day is marked partial");
+    }
+
+    #[test]
+    fn historical_analytics_rejects_invalid_or_oversized_day_ranges() {
+        let connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        assert!(query_historical_task_analytics(&connection, vec![
+            HistoricalAnalyticsDay { start: 10, end: 10 }
+        ]).is_err());
+        assert!(query_historical_task_analytics(&connection, (0..32).map(|day| {
+            HistoricalAnalyticsDay { start: day, end: day + 1 }
+        }).collect()).is_err());
     }
 }

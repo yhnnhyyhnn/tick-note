@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 4;
+pub const CURRENT_SCHEMA_VERSION: i64 = 5;
 
 pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -27,6 +27,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 4 {
         connection.execute_batch(include_str!("../migrations/0004_note_categories_tags.sql"))?;
+        version = 4;
+    }
+    if version < 5 {
+        connection.execute_batch(include_str!("../migrations/0005_task_state_history.sql"))?;
     }
     Ok(())
 }
@@ -246,6 +250,77 @@ mod tests {
             [],
         );
         assert!(duplicate.is_err(), "composite primary key should reject duplicate links");
+    }
+
+    #[test]
+    fn task_history_migration_backfills_baseline_and_tracks_mutations_after_permanent_delete() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(include_str!("../migrations/0001_initial.sql")).unwrap();
+        connection.execute_batch(include_str!("../migrations/0002_reminder_delivery_state.sql")).unwrap();
+        connection.execute_batch(include_str!("../migrations/0003_reminder_snooze.sql")).unwrap();
+        connection.execute_batch(include_str!("../migrations/0004_note_categories_tags.sql")).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('legacy-history-task', 'Legacy task', 'todo', 500, 10, 10)",
+            [],
+        ).unwrap();
+
+        migrate(&connection).expect("v4 database should migrate to task history");
+        let baseline: (String, String, Option<i64>) = connection.query_row(
+            "SELECT event_type, status, due_at FROM task_state_history WHERE task_id = 'legacy-history-task'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(baseline, ("baseline".to_string(), "todo".to_string(), Some(500)));
+
+        connection.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = 20, updated_at = 20 WHERE id = 'legacy-history-task'",
+            [],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET status = 'todo', completed_at = NULL, due_at = 900, updated_at = 30 WHERE id = 'legacy-history-task'",
+            [],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET deleted_at = 40, updated_at = 40 WHERE id = 'legacy-history-task'",
+            [],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET deleted_at = NULL, updated_at = 50 WHERE id = 'legacy-history-task'",
+            [],
+        ).unwrap();
+        connection.execute("DELETE FROM tasks WHERE id = 'legacy-history-task'", []).unwrap();
+
+        let events: Vec<String> = {
+            let mut statement = connection.prepare(
+                "SELECT event_type FROM task_state_history WHERE task_id = 'legacy-history-task' ORDER BY sequence",
+            ).unwrap();
+            statement.query_map([], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        assert_eq!(events, vec![
+            "baseline", "status_changed", "status_changed", "deleted", "restored", "permanently_deleted"
+        ]);
+        let retained: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM task_state_history WHERE task_id = 'legacy-history-task'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(retained, 6, "permanent task deletion must not cascade its analytics history");
+    }
+
+    #[test]
+    fn new_tasks_are_tracked_automatically_by_database_trigger() {
+        let connection = open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('tracked-task', 'Tracked', 100, 100)",
+            [],
+        ).unwrap();
+        let event: (String, String, i64) = connection.query_row(
+            "SELECT event_type, status, occurred_at FROM task_state_history WHERE task_id = 'tracked-task'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(event, ("created".to_string(), "todo".to_string(), 100));
     }
 
     #[test]

@@ -13,12 +13,14 @@
 - Global search across notes and tasks.
 - Reminder management, recurring schedules, bounded delivery retries, and durable snooze actions.
 - Dashboard metrics, weekly trend, recent notes, and date-range analytics.
+- Durable task-state history and historical completion/overdue trends, with an explicit migration-time baseline for existing tasks.
 - Recycle bins for notes and tasks.
 - SQLite backup and restore workflows.
 
 ### Improved
 - Monthly recurrence remains anchored to the original schedule date.
 - Analytics and weekly summaries use local-calendar boundaries and deterministic daylight-saving-time handling.
+- Historical completion counts record each transition into completed; daily overdue counts use the latest task state at the local day boundary. Pre-migration history is not fabricated.
 - Restoring a backup refreshes management data and recreates visible note windows.
 
 ### Verification status

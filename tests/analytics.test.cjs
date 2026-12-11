@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {
   getAnalyticsBounds,
   getAnalyticsMetrics,
+  getHistoricalAnalyticsDays,
   selectAnalyticsTasks,
 } = require("../.test-build/analytics.js");
 
@@ -41,6 +42,31 @@ test("week and month ranges use calendar boundaries across DST", () => {
     assert.equal(week.end - week.start, 167 * 3600);
     const month = getAnalyticsBounds("month", localNoon("2026-03-15"));
     assert.equal(month.end - month.start, 743 * 3600);
+  });
+});
+
+test("historical day buckets preserve 23-hour spring-forward days", () => {
+  inZone("America/New_York", () => {
+    const days = getHistoricalAnalyticsDays(localNoon("2026-03-09"), 2);
+    assert.equal(days.length, 2);
+    assert.equal(days[0].end - days[0].start, 23 * 3600);
+    assert.equal(new Date(days[0].start * 1000).getDate(), 8);
+    assert.equal(days[1].end, Math.floor(localNoon("2026-03-09").getTime() / 1000));
+  });
+});
+
+test("historical day buckets preserve 25-hour fall-back days", () => {
+  inZone("America/New_York", () => {
+    const days = getHistoricalAnalyticsDays(localNoon("2026-11-02"), 2);
+    assert.equal(days[0].end - days[0].start, 25 * 3600);
+    assert.equal(new Date(days[0].start * 1000).getDate(), 1);
+  });
+});
+
+test("historical day buckets omit a not-yet-started current day at midnight", () => {
+  inZone("Asia/Tokyo", () => {
+    const midnight = new Date(2026, 4, 1, 0, 0, 0);
+    assert.deepEqual(getHistoricalAnalyticsDays(midnight, 1), []);
   });
 });
 

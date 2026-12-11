@@ -8,6 +8,29 @@ export type AnalyticsTask = {
 
 export type AnalyticsBounds = { start: number; end: number };
 
+export type HistoricalAnalyticsDay = { start: number; end: number; label: string };
+
+/** Build local-calendar buckets; the current day is capped at the current instant. */
+export function getHistoricalAnalyticsDays(now: Date, count = 7): HistoricalAnalyticsDay[] {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const formatter = new Intl.DateTimeFormat("zh-CN", { weekday: "short" });
+  const days: HistoricalAnalyticsDay[] = [];
+
+  for (let index = 0; index < count; index += 1) {
+    const date = new Date(today);
+    date.setDate(date.getDate() - count + 1 + index);
+    const nextDate = new Date(date);
+    nextDate.setDate(nextDate.getDate() + 1);
+    const start = Math.floor(date.getTime() / 1000);
+    const end = Math.min(Math.floor(nextDate.getTime() / 1000), nowSeconds);
+    if (end <= start) continue;
+    days.push({ start, end, label: formatter.format(date) });
+  }
+
+  return days;
+}
+
 function parseLocalDate(value: string): Date | null {
   if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(value)) return null;
   const [year, month, day] = value.split("-").map(Number);
