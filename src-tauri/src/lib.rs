@@ -1964,11 +1964,26 @@ fn set_current_window_pin(
 ) -> Result<(), String> {
     window.set_always_on_top(pinned).map_err(|e| e.to_string())?;
     if let Some(note_id) = window.label().strip_prefix("note-") {
-        let connection = db.0.lock().map_err(|e| e.to_string())?;
-        connection.execute(
-            "UPDATE note_windows SET always_on_top = ?1, updated_at = ?2 WHERE note_id = ?3",
-            params![pinned, now_unix(), note_id],
-        ).map_err(|e| e.to_string())?;
+        let persist_result = (|| -> Result<(), String> {
+            let connection = db.0.lock().map_err(|e| e.to_string())?;
+            let changed = connection.execute(
+                "UPDATE note_windows SET always_on_top = ?1, updated_at = ?2 WHERE note_id = ?3",
+                params![pinned, now_unix(), note_id],
+            ).map_err(|e| e.to_string())?;
+            if changed != 1 {
+                return Err("便签窗口状态不存在，无法保存置顶设置".to_string());
+            }
+            Ok(())
+        })();
+
+        if let Err(persist_error) = persist_result {
+            return match window.set_always_on_top(!pinned) {
+                Ok(()) => Err(persist_error),
+                Err(rollback_error) => Err(format!(
+                    "{persist_error}; additionally failed to restore native pin state: {rollback_error}"
+                )),
+            };
+        }
     }
     Ok(())
 }
