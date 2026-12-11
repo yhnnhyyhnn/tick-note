@@ -1491,83 +1491,130 @@ fn ready_reminder_query() -> String {
     )
 }
 
+fn collect_due_reminder_notices(
+    connection: &mut rusqlite::Connection,
+    now: i64,
+) -> Result<Vec<ReminderNotice>, String> {
+    let tx = connection.transaction().map_err(|error| format!("Could not start reminder scheduler transaction: {error}"))?;
+
+    let due_query = due_reminder_query();
+    let due_items = {
+        let mut statement = tx.prepare(&due_query)
+            .map_err(|error| format!("Could not prepare due reminder query: {error}"))?;
+        statement.query_map(params![now], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, i64>(6)?,
+        )))
+            .map_err(|error| format!("Could not query due reminders: {error}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| format!("Could not decode a due reminder row: {error}"))?
+    };
+
+    for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
+        let occurrence_key = scheduled_at.to_string();
+        let execution_id = uuid::Uuid::new_v4().to_string();
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+            params![execution_id, reminder_id, occurrence_key, scheduled_at, now],
+        ).map_err(|error| format!("Could not create reminder execution for {reminder_id}: {error}"))?;
+
+        if inserted > 0 {
+            tx.execute(
+                "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 0, ?2, ?2)",
+                params![execution_id, now],
+            ).map_err(|error| format!("Could not create delivery state for reminder {reminder_id}: {error}"))?;
+
+            let changed = if let Some(rule) = recurrence_rule.as_deref() {
+                if let Some(next_fire_at) = next_recurrence_after(
+                    reminder_recurrence_anchor(trigger_at, lead_minutes),
+                    rule,
+                    now,
+                ) {
+                    tx.execute(
+                        "UPDATE reminders SET is_enabled = 1, next_fire_at = ?1, last_fired_at = ?2, updated_at = ?2 WHERE id = ?3",
+                        params![next_fire_at, now, reminder_id],
+                    )
+                } else {
+                    tx.execute(
+                        "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
+                        params![now, reminder_id],
+                    )
+                }
+            } else {
+                tx.execute(
+                    "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![now, reminder_id],
+                )
+            }.map_err(|error| format!("Could not advance reminder schedule {reminder_id}: {error}"))?;
+
+            if changed != 1 {
+                return Err(format!("Reminder {reminder_id} disappeared while recording its due occurrence"));
+            }
+        }
+    }
+
+    let ready_query = ready_reminder_query();
+    let ready = {
+        let mut statement = tx.prepare(&ready_query)
+            .map_err(|error| format!("Could not prepare ready reminder query: {error}"))?;
+        statement.query_map(params![now], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+        )))
+            .map_err(|error| format!("Could not query ready reminders: {error}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| format!("Could not decode a ready reminder row: {error}"))?
+    };
+
+    let mut notices = Vec::with_capacity(ready.len());
+    for (execution_id, reminder_id, task_id, title, scheduled_at, attempts_made) in ready {
+        let attempt_count = attempts_made + 1;
+        let next_attempt_at = next_reminder_retry_at(attempt_count, now);
+        let changed = tx.execute(
+            "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, updated_at = ?3 WHERE execution_id = ?4",
+            params![attempt_count, next_attempt_at, now, execution_id],
+        ).map_err(|error| format!("Could not update retry state for execution {execution_id}: {error}"))?;
+        if changed != 1 {
+            return Err(format!("Delivery state for execution {execution_id} disappeared"));
+        }
+        notices.push(ReminderNotice {
+            reminder_id,
+            execution_id,
+            task_id,
+            title,
+            scheduled_at,
+            attempt_count,
+        });
+    }
+
+    tx.commit().map_err(|error| format!("Could not commit reminder scheduler transaction: {error}"))?;
+    Ok(notices)
+}
+
 fn start_reminder_scheduler(app: AppHandle) {
     std::thread::spawn(move || loop {
         let state = app.state::<storage::DbState>();
-        let due_notices = if let Ok(mut connection) = state.0.lock() {
-            let now = now_unix();
-            let mut notices = Vec::new();
-            let due_query = due_reminder_query();
-            let due_items = match connection.prepare(&due_query) {
-                Ok(mut statement) => statement.query_map(params![now], |row| Ok((
-                    row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?, row.get::<_, i64>(3)?,
-                    row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-
-            if let Ok(tx) = connection.transaction() {
-                for (reminder_id, task_id, title, scheduled_at, recurrence_rule, trigger_at, lead_minutes) in due_items {
-                    let occurrence_key = scheduled_at.to_string();
-                    let execution_id = uuid::Uuid::new_v4().to_string();
-                    let inserted = tx.execute(
-                        "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
-                        params![execution_id, reminder_id, occurrence_key, scheduled_at, now],
-                    ).unwrap_or(0);
-                    if inserted > 0 {
-                        let _ = tx.execute(
-                            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES (?1, 0, ?2, ?2)",
-                            params![execution_id, now],
-                        );
-                        if let Some(rule) = recurrence_rule.as_deref() {
-                            if let Some(next_fire_at) = next_recurrence_after(reminder_recurrence_anchor(trigger_at, lead_minutes), rule, now) {
-                                let _ = tx.execute(
-                                    "UPDATE reminders SET is_enabled = 1, next_fire_at = ?1, last_fired_at = ?2, updated_at = ?2 WHERE id = ?3",
-                                    params![next_fire_at, now, reminder_id],
-                                );
-                            } else {
-                                let _ = tx.execute(
-                                    "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
-                                    params![now, reminder_id],
-                                );
-                            }
-                        } else {
-                            let _ = tx.execute(
-                                "UPDATE reminders SET is_enabled = 0, next_fire_at = NULL, last_fired_at = ?1, updated_at = ?1 WHERE id = ?2",
-                                params![now, reminder_id],
-                            );
-                        }
-                    }
+        let due_notices = match state.0.lock() {
+            Ok(mut connection) => match collect_due_reminder_notices(&mut connection, now_unix()) {
+                Ok(notices) => notices,
+                Err(error) => {
+                    eprintln!("Tick Note reminder scheduler database transition failed: {error}");
+                    Vec::new()
                 }
-
-                let ready_query = ready_reminder_query();
-                let ready = match tx.prepare(&ready_query) {
-                    Ok(mut statement) => statement.query_map(params![now], |row| Ok((
-                        row.get::<_, String>(0)?, row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?, row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?, row.get::<_, i64>(5)?,
-                    ))).map(|rows| rows.filter_map(Result::ok).collect::<Vec<_>>()).unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                };
-
-                for (execution_id, reminder_id, task_id, title, scheduled_at, attempts_made) in ready {
-                    let attempt_count = attempts_made + 1;
-                    let next_attempt_at = next_reminder_retry_at(attempt_count, now);
-                    let _ = tx.execute(
-                        "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, updated_at = ?3 WHERE execution_id = ?4",
-                        params![attempt_count, next_attempt_at, now, execution_id],
-                    );
-                    notices.push(ReminderNotice {
-                        reminder_id, execution_id, task_id, title, scheduled_at, attempt_count,
-                    });
-                }
-                let _ = tx.commit();
+            },
+            Err(error) => {
+                eprintln!("Tick Note reminder scheduler could not lock the database: {error}");
+                Vec::new()
             }
-            notices
-        } else {
-            Vec::new()
         };
 
         for notice in due_notices {
