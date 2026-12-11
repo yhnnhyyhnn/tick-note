@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getAnalyticsBounds, getAnalyticsMetrics } from "./analytics";
+import { sortTasks, type TaskSortDirection, type TaskSortField } from "./taskSorting";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 const params = new URLSearchParams(window.location.search);
@@ -121,12 +122,17 @@ async function saveTaskEdit() {
 const taskView = ref<"list" | "board">("list");
 const taskSearch = ref("");
 const taskStatusFilter = ref("all");
-const filteredTasks = computed(() => tasks.value.filter((task) => {
+const taskSortField = ref<TaskSortField>("due_at");
+const taskSortDirection = ref<TaskSortDirection>("asc");
+const filteredTasks = computed(() => {
   const query = taskSearch.value.trim().toLocaleLowerCase();
-  const matchesText = !query || (task.title + " " + task.description).toLocaleLowerCase().includes(query);
-  const matchesStatus = taskStatusFilter.value === "all" || task.status === taskStatusFilter.value;
-  return matchesText && matchesStatus;
-}));
+  const matching = tasks.value.filter((task) => {
+    const matchesText = !query || (task.title + " " + task.description).toLocaleLowerCase().includes(query);
+    const matchesStatus = taskStatusFilter.value === "all" || task.status === taskStatusFilter.value;
+    return matchesText && matchesStatus;
+  });
+  return sortTasks(matching, taskSortField.value, taskSortDirection.value);
+});
 type ReminderItem = {id:string;task_id:string;task_title:string;next_fire_at:number|null;trigger_at:number;lead_minutes:number|null;recurrence_rule:string|null;is_enabled:boolean;last_delivery_status:string|null;delivery_attempts:number|null;last_delivery_error:string|null};
 const reminders = ref<ReminderItem[]>([]);
 const editingReminderId = ref("");
@@ -834,6 +840,10 @@ onBeforeUnmount(() => {
             <select v-model="taskStatusFilter" aria-label="按状态筛选">
               <option value="all">全部状态</option><option value="todo">待办</option><option value="in_progress">进行中</option><option value="completed">已完成</option><option value="cancelled">已取消</option>
             </select>
+            <select v-model="taskSortField" aria-label="任务排序字段">
+              <option value="due_at">按截止时间</option><option value="priority">按优先级</option><option value="created_at">按创建时间</option><option value="updated_at">按更新时间</option><option value="title">按标题</option>
+            </select>
+            <button class="text-button" :aria-label="taskSortDirection==='asc' ? '升序排列，点击切换为降序' : '降序排列，点击切换为升序'" @click="taskSortDirection=taskSortDirection==='asc' ? 'desc' : 'asc'">{{taskSortDirection==='asc' ? '升序 ↑' : '降序 ↓'}}</button>
             <button v-if="taskSearch || taskStatusFilter !== 'all'" class="text-button" @click="taskSearch=''; taskStatusFilter='all'">清除筛选</button>
             <span>{{filteredTasks.length}} / {{tasks.length}} 项</span>
           </div>
