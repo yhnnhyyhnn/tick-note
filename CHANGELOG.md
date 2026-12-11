@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Show the correct Settings label in the management-center breadcrumb instead of falling back to Analytics.
 - Remove only Tick Note's Windows Run-key autostart value during a full MSI uninstall while preserving the preference during MSI major upgrades.
 - Suppress due and pending reminder delivery for archived tasks; unarchiving an active task restores eligibility.
 - Restore note windows inside connected monitor work areas when a saved display is disconnected or the window is partially off-screen; retain monitor identity and DPI scale across restarts.
