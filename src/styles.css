@@ -126,6 +126,9 @@
 .reminder-delivery-pending {
   color: #a66a2c;
 }
+.reminder-delivery-skipped {
+  color: #858b96;
+}
 .reminder-state { border-radius: 999px; padding: 4px 9px; background: #f1f2f4; color: #747b87; font-size: 11px; white-space: nowrap; }
 .reminder-state.enabled { background: #e8f5ed; color: #34754d; }
 .reminder-edit-form { flex-basis: 100%; display: grid; grid-template-columns: repeat(3, minmax(130px, 1fr)); gap: 10px; padding: 12px; border-radius: 10px; background: var(--surface-muted, #f7f8fa); }
