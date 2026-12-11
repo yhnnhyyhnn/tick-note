@@ -316,11 +316,11 @@ mod tests {
             [],
         ).unwrap();
         let event: (String, String, i64) = connection.query_row(
-            "SELECT event_type, title, occurred_at FROM task_state_history WHERE task_id = 'tracked-task'",
+            "SELECT event_type, status, occurred_at FROM task_state_history WHERE task_id = 'tracked-task'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).unwrap();
-        assert_eq!(event, ("created".to_string(), "Tracked".to_string(), 100));
+        assert_eq!(event, ("created".to_string(), "todo".to_string(), 100));
     }
 
     #[test]
