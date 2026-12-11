@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Prepare new note records and their initial hidden floating-window state in one SQLite transaction, avoiding incomplete notes when window-state persistence fails.
+
+### Fixed
 - Restore notes from the recycle bin atomically with their floating-window hidden state, preventing partial restores when the window-state update fails.
 - Record single-instance management-window activation and close-to-tray hide failures in the shared app diagnostics log.
 - Report Windows autostart registry deletion failures instead of falsely confirming that sign-in startup was disabled.

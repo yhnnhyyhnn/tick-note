@@ -221,6 +221,52 @@ fn rollback_note_window_show(
     }
 }
 
+fn prepare_note_window_record(
+    connection: &mut rusqlite::Connection,
+    id: &str,
+    now: i64,
+) -> Result<(Option<f64>, Option<f64>, f64, f64, bool, Option<String>, f64), String> {
+    let tx = connection.transaction().map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
+        params![id, now],
+    ).map_err(|error| error.to_string())?;
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL)",
+        params![id],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !active {
+        return Err("便签已归档或已移入回收站".to_string());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO note_windows (id, note_id, is_hidden, updated_at) VALUES (?1, ?2, 1, ?3)",
+        params![uuid::Uuid::new_v4().to_string(), id, now],
+    ).map_err(|error| error.to_string())?;
+    let changed = tx.execute(
+        "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+        params![now, id],
+    ).map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err(format!("便签窗口状态不存在，无法安全打开便签 {id}"));
+    }
+    let state = tx.query_row(
+        "SELECT x, y, width, height, always_on_top, monitor_id, scale_factor FROM note_windows WHERE note_id = ?1",
+        params![id],
+        |row| Ok((
+            row.get::<_, Option<f64>>(0)?,
+            row.get::<_, Option<f64>>(1)?,
+            row.get::<_, f64>(2)?,
+            row.get::<_, f64>(3)?,
+            row.get::<_, bool>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, f64>(6)?,
+        )),
+    ).map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(state)
+}
+
 #[tauri::command]
 fn create_note_window(
     app: AppHandle,
@@ -231,40 +277,8 @@ fn create_note_window(
     let label = format!("note-{id}");
     let now = now_unix();
     let (x, y, width, height, always_on_top, monitor_id, saved_scale_factor) = {
-        let connection = db.0.lock().map_err(|e| e.to_string())?;
-        connection.execute(
-            "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
-            params![id, now],
-        ).map_err(|e| e.to_string())?;
-        let active: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM notes WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL)",
-            params![id], |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
-        if !active { return Err("便签已归档或已移入回收站".to_string()); }
-        connection.execute(
-            "INSERT OR IGNORE INTO note_windows (id, note_id, is_hidden, updated_at) VALUES (?1, ?2, 1, ?3)",
-            params![uuid::Uuid::new_v4().to_string(), id, now],
-        ).map_err(|e| e.to_string())?;
-        let changed = connection.execute(
-            "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
-            params![now, id],
-        ).map_err(|e| e.to_string())?;
-        if changed != 1 {
-            return Err(format!("便签窗口状态不存在，无法安全打开便签 {id}"));
-        }
-        connection.query_row(
-            "SELECT x, y, width, height, always_on_top, monitor_id, scale_factor FROM note_windows WHERE note_id = ?1",
-            params![id],
-            |row| Ok((
-                row.get::<_, Option<f64>>(0)?,
-                row.get::<_, Option<f64>>(1)?,
-                row.get::<_, f64>(2)?,
-                row.get::<_, f64>(3)?,
-                row.get::<_, bool>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, f64>(6)?,
-            )),
-        ).map_err(|e| e.to_string())?
+        let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+        prepare_note_window_record(&mut connection, &id, now)?
     };
 
     if let Some(existing) = app.get_webview_window(&label) {
@@ -4589,5 +4603,73 @@ mod note_restore_transaction_tests {
             |row| row.get(0),
         ).expect("note state should remain readable");
         assert_eq!(deleted_at, Some(10));
+    }
+}
+
+
+#[cfg(test)]
+mod note_window_prepare_transaction_tests {
+    use super::prepare_note_window_record;
+    use crate::storage;
+    use rusqlite::Connection;
+    use std::path::Path;
+
+    #[test]
+    fn note_window_insert_failure_rolls_back_new_note() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute_batch(
+            "CREATE TRIGGER fail_note_window_insert
+             BEFORE INSERT ON note_windows
+             BEGIN SELECT RAISE(ABORT, 'forced note-window insert failure'); END;",
+        ).expect("failure trigger should be installed");
+
+        let error = prepare_note_window_record(&mut connection, "atomic-note", 20)
+            .expect_err("window insert failure must fail preparation");
+        assert!(error.contains("forced note-window insert failure"));
+        assert_eq!(count(&connection, "notes"), 0, "new note must roll back");
+        assert_eq!(count(&connection, "note_windows"), 0, "window state must remain absent");
+    }
+
+    #[test]
+    fn note_window_initial_state_failure_rolls_back_new_note_and_window() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute_batch(
+            "CREATE TRIGGER fail_note_window_initial_update
+             BEFORE UPDATE OF is_hidden ON note_windows
+             BEGIN SELECT RAISE(ABORT, 'forced initial hidden-state failure'); END;",
+        ).expect("failure trigger should be installed");
+
+        let error = prepare_note_window_record(&mut connection, "atomic-note", 20)
+            .expect_err("initial hidden-state failure must fail preparation");
+        assert!(error.contains("forced initial hidden-state failure"));
+        assert_eq!(count(&connection, "notes"), 0, "new note must roll back");
+        assert_eq!(count(&connection, "note_windows"), 0, "new window state must roll back");
+    }
+
+    #[test]
+    fn note_window_preparation_commits_note_and_hidden_window_together() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        let state = prepare_note_window_record(&mut connection, "atomic-note", 20)
+            .expect("note and hidden window state should be prepared");
+
+        assert_eq!(state.2, 360.0);
+        assert_eq!(state.3, 300.0);
+        assert!(state.4, "new notes should preserve the default pin state");
+        assert_eq!(count(&connection, "notes"), 1);
+        assert_eq!(count(&connection, "note_windows"), 1);
+        let hidden: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'atomic-note'",
+            [],
+            |row| row.get(0),
+        ).expect("hidden state should be readable");
+        assert!(hidden);
+    }
+
+    fn count(connection: &Connection, table: &str) -> i64 {
+        connection.query_row(
+            &format!("SELECT COUNT(*) FROM {table}"),
+            [],
+            |row| row.get(0),
+        ).expect("row count should be readable")
     }
 }
