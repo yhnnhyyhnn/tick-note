@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Remove inactive theme and overflow buttons from the management-center toolbar until their actions are implemented.
 - Show the correct Settings label in the management-center breadcrumb instead of falling back to Analytics.
 - Remove only Tick Note's Windows Run-key autostart value during a full MSI uninstall while preserving the preference during MSI major upgrades.
 - Suppress due and pending reminder delivery for archived tasks; unarchiving an active task restores eligibility.
