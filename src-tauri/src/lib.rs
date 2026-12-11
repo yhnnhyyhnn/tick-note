@@ -1870,11 +1870,10 @@ fn ensure_restore_source_is_not_live_database(
         return Err("Cannot restore from the active database file".to_string());
     }
 
-    let source_metadata = std::fs::metadata(&canonical_source).map_err(|e| e.to_string())?;
-    let live_metadata = std::fs::metadata(&canonical_live).map_err(|e| e.to_string())?;
-
     #[cfg(unix)]
     {
+        let source_metadata = std::fs::metadata(&canonical_source).map_err(|e| e.to_string())?;
+        let live_metadata = std::fs::metadata(&canonical_live).map_err(|e| e.to_string())?;
         use std::os::unix::fs::MetadataExt;
         if source_metadata.dev() == live_metadata.dev()
             && source_metadata.ino() == live_metadata.ino()
