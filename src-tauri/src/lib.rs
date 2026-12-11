@@ -275,7 +275,7 @@ fn create_note_window(
             return Err(rollback_note_window_show(&existing, error));
         }
         if let Err(error) = existing.set_focus() {
-            eprintln!("Tick Note: note window {id} was shown but could not be focused: {error}");
+            log_app_diagnostic(&app, "note-window", &format!("Note window {id} was shown but could not be focused: {error}"));
         }
         return Ok(label);
     }
@@ -1642,37 +1642,46 @@ fn collect_due_reminder_notices(
     Ok(notices)
 }
 
-fn log_reminder_scheduler_error(app: &AppHandle, message: &str) {
+fn append_app_diagnostic(
+    log_dir: &std::path::Path,
+    component: &str,
+    message: &str,
+) -> Result<(), String> {
     use std::io::Write;
 
-    let log_dir = match app.path().app_data_dir() {
-        Ok(path) => path,
-        Err(error) => {
-            eprintln!("Could not resolve Tick Note app data directory for scheduler diagnostics: {error}; original error: {message}");
-            return;
+    std::fs::create_dir_all(log_dir).map_err(|error| format!("Could not create diagnostic directory: {error}"))?;
+    let log_path = log_dir.join("app-diagnostics.log");
+    if std::fs::metadata(&log_path)
+        .map(|metadata| metadata.len() > 1_048_576)
+        .unwrap_or(false)
+    {
+        let rotated_path = log_dir.join("app-diagnostics.log.1");
+        if rotated_path.exists() {
+            std::fs::remove_file(&rotated_path)
+                .map_err(|error| format!("Could not remove previous diagnostic log: {error}"))?;
         }
-    };
-    if let Err(error) = std::fs::create_dir_all(&log_dir) {
-        eprintln!("Could not create Tick Note scheduler diagnostic directory: {error}; original error: {message}");
-        return;
+        std::fs::rename(&log_path, &rotated_path)
+            .map_err(|error| format!("Could not rotate diagnostic log: {error}"))?;
     }
 
-    let log_path = log_dir.join("reminder-scheduler.log");
-    if std::fs::metadata(&log_path).map(|metadata| metadata.len() > 1_048_576).unwrap_or(false) {
-        let rotated_path = log_dir.join("reminder-scheduler.log.1");
-        let _ = std::fs::remove_file(&rotated_path);
-        if let Err(error) = std::fs::rename(&log_path, &rotated_path) {
-            eprintln!("Could not rotate Tick Note scheduler diagnostics: {error}; original error: {message}");
-        }
-    }
-
-    let result = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
-        .and_then(|mut file| writeln!(file, "{} {}", now_unix(), message));
-    if let Err(error) = result {
-        eprintln!("Could not write Tick Note scheduler diagnostics: {error}; original error: {message}");
+        .and_then(|mut file| writeln!(file, "{} [{}] {}", now_unix(), component, message))
+        .map_err(|error| format!("Could not append diagnostic log: {error}"))
+}
+
+fn log_app_diagnostic(app: &AppHandle, component: &str, message: &str) {
+    match app.path().app_data_dir() {
+        Ok(log_dir) => {
+            if let Err(error) = append_app_diagnostic(&log_dir, component, message) {
+                eprintln!("Tick Note diagnostic logging failed: {error}; original: [{component}] {message}");
+            }
+        }
+        Err(error) => {
+            eprintln!("Tick Note diagnostic directory unavailable: {error}; original: [{component}] {message}");
+        }
     }
 }
 
@@ -1683,12 +1692,12 @@ fn start_reminder_scheduler(app: AppHandle) {
             Ok(mut connection) => match collect_due_reminder_notices(&mut connection, now_unix()) {
                 Ok(notices) => notices,
                 Err(error) => {
-                    log_reminder_scheduler_error(&app, &format!("Database transition failed: {error}"));
+                    log_app_diagnostic(&app, "reminder-scheduler", &format!("Database transition failed: {error}"));
                     Vec::new()
                 }
             },
             Err(error) => {
-                log_reminder_scheduler_error(&app, &format!("Could not lock database: {error}"));
+                log_app_diagnostic(&app, "reminder-scheduler", &format!("Could not lock database: {error}"));
                 Vec::new()
             }
         };
@@ -1704,8 +1713,9 @@ fn start_reminder_scheduler(app: AppHandle) {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
                     Ok(eligible) => eligible,
                     Err(error) => {
-                        log_reminder_scheduler_error(
+                        log_app_diagnostic(
                             &app,
+                            "reminder-scheduler",
                             &format!("Could not recheck eligibility for execution {}: {error}", notice.execution_id),
                         );
                         continue;
@@ -1728,8 +1738,9 @@ fn start_reminder_scheduler(app: AppHandle) {
                         ),
                     ] {
                         if let Err(error) = result {
-                            log_reminder_scheduler_error(
+                            log_app_diagnostic(
                                 &app,
+                                "reminder-scheduler",
                                 &format!("Could not persist suppression for execution {}: {error}", notice.execution_id),
                             );
                         }
@@ -2348,7 +2359,7 @@ fn toggle_all_note_windows(app: &AppHandle) {
         // The individual hide command updates the persisted hidden flag only after save succeeds.
         for window in windows {
             if let Err(error) = window.emit("request-hide-note-window", ()) {
-                eprintln!("Tick Note: failed to request note hide: {error}");
+                log_app_diagnostic(app, "tray-note-windows", &format!("Failed to request note hide: {error}"));
             }
         }
         return;
@@ -2357,13 +2368,13 @@ fn toggle_all_note_windows(app: &AppHandle) {
     for window in windows {
         // A hidden webview may have been edited through the management center.
         if let Err(error) = window.emit("refresh-note-window", ()) {
-            eprintln!("Tick Note: failed to refresh hidden note: {error}");
+            log_app_diagnostic(app, "tray-note-windows", &format!("Failed to refresh hidden note: {error}"));
         }
         // The display layout may have changed while the app was running. Apply the
         // same monitor-aware recovery used by the single-note reopen path.
         recover_existing_note_window_position(&window, app);
         if let Err(error) = window.show() {
-            eprintln!("Tick Note: failed to show {}: {error}", window.label());
+            log_app_diagnostic(app, "tray-note-windows", &format!("Failed to show {}: {error}", window.label()));
             continue;
         }
 
@@ -2379,9 +2390,11 @@ fn toggle_all_note_windows(app: &AppHandle) {
         if let Err(persist_error) = persist_result {
             // Keep native visibility aligned with the still-hidden database state.
             match window.hide() {
-                Ok(()) => eprintln!("Tick Note: {persist_error}; note window was returned to hidden state"),
-                Err(hide_error) => eprintln!(
-                    "Tick Note: {persist_error}; additionally failed to roll back native visibility: {hide_error}"
+                Ok(()) => log_app_diagnostic(app, "tray-note-windows", &format!("{persist_error}; note window was returned to hidden state")),
+                Err(hide_error) => log_app_diagnostic(
+                    app,
+                    "tray-note-windows",
+                    &format!("{persist_error}; additionally failed to roll back native visibility: {hide_error}"),
                 ),
             }
         }
@@ -2493,7 +2506,7 @@ pub fn run() {
                 .build(app)?;
 
             if let Err(error) = restore_note_windows(app.handle()) {
-                eprintln!("Tick Note: startup note-window restore failed: {error}");
+                log_app_diagnostic(app.handle(), "note-window-restore", &format!("Startup note-window restore failed: {error}"));
             }
             if std::env::args().any(|arg| arg == "--background") {
                 if let Some(manager) = app.get_webview_window("manager") {
@@ -2563,7 +2576,7 @@ pub fn run() {
                     WindowEvent::CloseRequested { api, .. } => {
                         api.prevent_close();
                         if let Err(error) = persist_note_window(window) {
-                            eprintln!("Tick Note: {error}");
+                            log_app_diagnostic(window.app_handle(), "note-window-geometry", &error.to_string());
                         }
                         // Native close (for example Alt+F4) must use the same awaited
                         // save path as the note toolbar and tray bulk-hide action.
