@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- Preserve an existing backup until its replacement has been created and integrity-checked; use a same-directory temporary file and rollback-safe rename.
+
 ### Improved
 - Explain skipped/cancelled reminder deliveries in the management center instead of leaving the latest delivery state blank.
 
