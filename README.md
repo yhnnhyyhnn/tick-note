@@ -42,3 +42,11 @@ Development is milestone-based. Each milestone must include code, automated chec
 3. Background reminders, Windows notifications, and resume-from-sleep reconciliation.
 
 See [the product specification](docs/product/requirements.md), [technical architecture](docs/architecture/technical-design.md), [prototype validation plan](docs/architecture/prototype-validation.md), and [roadmap](docs/development/roadmap.md).
+
+## User and release documentation
+
+- [User guide](docs/user-guide.md)
+- [Changelog](CHANGELOG.md)
+- [Windows acceptance checklist](docs/windows-acceptance-checklist.md)
+
+The checklist distinguishes automated CI packaging from real Windows runtime acceptance; unchecked items must not be treated as verified.
