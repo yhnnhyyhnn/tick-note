@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Record tray menu, tray click, global shortcut, and notification navigation failures in the shared app diagnostics log instead of silently discarding errors.
 - Distinguish management-center cache refresh errors from database restore failures so a committed restore is never reported as failed.
 - Fix Rust query-row temporary lifetimes in the reminder scheduler so due/ready reminder rows are fully collected before prepared statements are dropped.
 - Refresh management-center data after a successful backup restore even when some floating-note windows report recovery warnings; distinguish partial success from restore failure.
