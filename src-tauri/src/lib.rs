@@ -3991,3 +3991,80 @@ mod restore_path_safety_tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod reminder_scheduler_transaction_tests {
+    use super::collect_due_reminder_notices;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn add_due_reminder(connection: &rusqlite::Connection, recurrence_rule: Option<&str>) {
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('scheduler-task', 'Scheduler task', 'todo', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES ('scheduler-reminder', 'scheduler-task', 'at_time', 100, 0, ?1, 'local', 1, 100, 1, 1)",
+            params![recurrence_rule],
+        ).expect("due reminder should be inserted");
+    }
+
+    #[test]
+    fn failed_delivery_state_insert_rolls_back_execution_and_recurrence() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_due_reminder(&connection, Some("daily"));
+        connection.execute_batch(
+            "CREATE TRIGGER fail_scheduler_delivery_state
+             BEFORE INSERT ON reminder_delivery_state
+             BEGIN SELECT RAISE(ABORT, 'forced delivery-state failure'); END;",
+        ).expect("failure trigger should be installed");
+
+        let result = collect_due_reminder_notices(&mut connection, 1_000);
+        assert!(result.is_err(), "scheduler must surface the database failure");
+
+        let execution_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_executions WHERE reminder_id = 'scheduler-reminder'",
+            [],
+            |row| row.get(0),
+        ).expect("execution count should be readable");
+        assert_eq!(execution_count, 0, "failed transaction must not leave an orphan execution");
+
+        let reminder_state: (bool, Option<i64>) = connection.query_row(
+            "SELECT is_enabled, next_fire_at FROM reminders WHERE id = 'scheduler-reminder'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("reminder state should be readable");
+        assert_eq!(reminder_state, (true, Some(100)), "failed transaction must not advance recurrence");
+    }
+
+    #[test]
+    fn successful_scheduler_transition_commits_execution_retry_state_and_one_shot_disable() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_due_reminder(&connection, None);
+
+        let notices = collect_due_reminder_notices(&mut connection, 1_000)
+            .expect("scheduler transition should commit");
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].attempt_count, 1);
+        assert_eq!(notices[0].task_id, "scheduler-task");
+
+        let execution_state: (String, i64, Option<i64>) = connection.query_row(
+            "SELECT e.delivery_status, s.attempt_count, s.next_attempt_at
+             FROM reminder_executions e
+             JOIN reminder_delivery_state s ON s.execution_id = e.id
+             WHERE e.reminder_id = 'scheduler-reminder'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).expect("execution and delivery state should both exist");
+        assert_eq!(execution_state, ("pending".to_string(), 1, Some(1_005)));
+
+        let reminder_state: (bool, Option<i64>) = connection.query_row(
+            "SELECT is_enabled, next_fire_at FROM reminders WHERE id = 'scheduler-reminder'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("reminder state should be readable");
+        assert_eq!(reminder_state, (false, None));
+    }
+}
