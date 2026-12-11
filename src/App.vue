@@ -430,7 +430,11 @@ async function hideCurrent() {
     window.alert("便签保存失败，暂未隐藏窗口。请检查后重试。");
     return;
   }
-  try { await invoke("hide_current_window"); } catch { window.close(); }
+  try {
+    await invoke("hide_current_window");
+  } catch (error) {
+    window.alert(`便签隐藏失败，窗口仍保持显示。请检查后重试：${String(error)}`);
+  }
 }
 async function loadTasks() {
   try {

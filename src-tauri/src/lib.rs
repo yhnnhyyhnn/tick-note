@@ -1980,11 +1980,26 @@ fn hide_current_window(
 ) -> Result<(), String> {
     window.hide().map_err(|e| e.to_string())?;
     if let Some(note_id) = window.label().strip_prefix("note-") {
-        let connection = db.0.lock().map_err(|e| e.to_string())?;
-        connection.execute(
-            "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
-            params![now_unix(), note_id],
-        ).map_err(|e| e.to_string())?;
+        let persist_result = (|| -> Result<(), String> {
+            let connection = db.0.lock().map_err(|e| e.to_string())?;
+            let changed = connection.execute(
+                "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+                params![now_unix(), note_id],
+            ).map_err(|e| e.to_string())?;
+            if changed != 1 {
+                return Err("便签窗口状态不存在，无法保存隐藏状态".to_string());
+            }
+            Ok(())
+        })();
+
+        if let Err(persist_error) = persist_result {
+            return match window.show() {
+                Ok(()) => Err(persist_error),
+                Err(show_error) => Err(format!(
+                    "{persist_error}; additionally failed to restore note visibility: {show_error}"
+                )),
+            };
+        }
     }
     Ok(())
 }
