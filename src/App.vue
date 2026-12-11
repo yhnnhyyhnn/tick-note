@@ -193,6 +193,7 @@ type HistoricalTrendPoint = {
   isPartial: boolean;
 };
 const historicalTrend = ref<HistoricalTrendPoint[]>([]);
+const historyTrackingStartedAt = ref(0);
 async function loadHistoricalAnalytics() {
   const now = new Date();
   const nowSeconds = Math.floor(now.getTime() / 1000);
@@ -218,6 +219,7 @@ async function loadHistoricalAnalytics() {
     }>("get_historical_task_analytics", {
       days: days.map(({start,end}) => ({start,end}))
     });
+    historyTrackingStartedAt.value = result.tracking_started_at;
     historicalTrend.value = result.points.map((point, index) => ({
       label: days[index].label + (point.is_partial ? "（部分）" : ""),
       count: point.completed_count,
@@ -227,6 +229,7 @@ async function loadHistoricalAnalytics() {
   } catch (error) {
     console.warn("Historical analytics are available after the task-history migration", error);
     historicalTrend.value = [];
+    historyTrackingStartedAt.value = 0;
   }
 }
 const weeklyTrend = computed(() => historicalTrend.value.map(point => ({
@@ -830,7 +833,7 @@ onBeforeUnmount(() => {
               <label v-for="task in todayTasks.slice(0, 4)" :key="task.id" class="task-row"><input type="checkbox" :checked="task.status==='completed'" @change="toggleTask(task.id)"/><span class="task-text" :class="{done:task.status==='completed'}">{{task.title}}</span><time>{{formatDue(task.due_at)}}</time></label>
               <p v-if="!todayTasks.length" class="dashboard-empty-notes">今天没有安排截止任务，享受一点自由时间吧。</p>
             </article>
-            <article class="panel trend-panel"><div class="panel-heading"><div><h2>本周完成趋势</h2><p>任务完成数量</p></div><button class="select-pill">本周⌄</button></div><div class="chart-placeholder"><div v-for="item in weeklyTrend" :key="item.label" class="bar-column"><i :style="{height:Math.max(6,item.count/maxWeeklyCount*100)+'%'}"></i><small>{{item.label}}</small><em>{{item.count}}</em></div></div></article>
+            <article class="panel trend-panel"><div class="panel-heading"><div><h2>本周完成趋势</h2><p>历史完成次数 · 当日逾期存量</p></div><button class="select-pill">本周⌄</button></div><div class="chart-placeholder"><div v-for="item in weeklyTrend" :key="item.label" class="bar-column"><i :style="{height:item.tracked?Math.max(6,item.count/maxWeeklyCount*100)+'%':'0%'}"></i><small>{{item.label}}</small><em>{{item.displayCount}}</em><small v-if="item.tracked">逾 {{item.overdueCount}}</small></div></div></article>
           </div>
           <article class="panel quick-panel"><div class="panel-heading"><div><h2>最近便签</h2><p>继续上次的记录</p></div><button class="text-button" @click="activeNav='notes'">全部便签 →</button></div><div v-if="notes.length" class="note-cards"><button v-for="(note,index) in notes.slice(0,3)" :key="note.id" :class="['mini-note',['cream','mint','lilac'][index%3]]" @click="openNoteWindow(note.id)"><span>{{note.title || "未命名便签"}}</span><strong>{{note.content.trim().slice(0,72) || "暂无内容"}}</strong><small>更新于 {{new Date(note.updated_at*1000).toLocaleString()}}</small></button></div><div v-else class="dashboard-empty-notes">还没有便签，创建一张便签记录灵感吧。</div></article>
         </template>
@@ -987,7 +990,7 @@ onBeforeUnmount(() => {
             <article class="panel analytics-summary"><h2>分类分布</h2><div v-for="item in analyticsCategoryDistribution" :key="item.id" class="distribution-row"><span>{{item.name}}</span><div><i :style="{width:(analyticsTasks.length?item.count/analyticsTasks.length*100:0)+'%'}"></i></div><strong>{{item.count}}</strong></div><p v-if="!analyticsCategoryDistribution.length" class="analytics-empty">所选周期内暂无任务。</p></article>
             <article class="panel analytics-summary"><h2>优先级分布</h2><div v-for="item in analyticsPriorityDistribution" :key="item.id" class="distribution-row"><span>{{item.name}}</span><div><i :style="{width:(analyticsTasks.length?item.count/analyticsTasks.length*100:0)+'%'}"></i></div><strong>{{item.count}}</strong></div><p v-if="!analyticsPriorityDistribution.length" class="analytics-empty">所选周期内暂无任务。</p></article>
           </div>
-          <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天完成趋势</h2><p>按任务完成时间统计，与上方创建周期筛选独立</p></div></div><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.count}}</strong><i :style="{height:Math.max(5,point.count/maxWeeklyCount*100)+'%'}"></i><small>{{point.label}}</small></div></div></article>
+          <article class="panel analytics-trend"><div class="panel-heading"><div><h2>近 7 天历史趋势</h2><p>完成数按每次进入已完成状态计数；逾期数为当日结束时仍逾期的任务</p></div></div><p class="analytics-empty" v-if="historyTrackingStartedAt">历史记录从 {{new Date(historyTrackingStartedAt*1000).toLocaleString()}} 开始，更早日期不补造数据；带“部分”的日期仅统计启用历史记录后的时段。</p><div class="analytics-bars"><div v-for="point in weeklyTrend" :key="point.label" class="analytics-bar"><strong>{{point.displayCount}}</strong><i :style="{height:point.tracked?Math.max(5,point.count/maxWeeklyCount*100)+'%':'0%'}"></i><small>{{point.label}}</small><em v-if="point.tracked">逾期 {{point.overdueCount}}</em></div></div></article>
         </template>
         <template v-else-if="activeNav==='settings'">
           <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
