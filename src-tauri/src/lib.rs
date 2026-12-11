@@ -1767,8 +1767,9 @@ fn start_reminder_scheduler(app: AppHandle) {
                         ),
                     ] {
                         if let Err(error) = result {
-                            log_reminder_scheduler_error(
+                            log_app_diagnostic(
                                 &app,
+                                "reminder-scheduler",
                                 &format!("Could not persist delivery result for execution {}: {error}", notice.execution_id),
                             );
                         }
@@ -1779,8 +1780,9 @@ fn start_reminder_scheduler(app: AppHandle) {
                             "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
                             params![snooze_status, notice.execution_id],
                         ) {
-                            log_reminder_scheduler_error(
+                            log_app_diagnostic(
                                 &app,
+                                "reminder-scheduler",
                                 &format!("Could not persist snooze result for execution {}: {error}", notice.execution_id),
                             );
                         }
@@ -1788,7 +1790,7 @@ fn start_reminder_scheduler(app: AppHandle) {
                     (delivered, false)
                 }
             } else {
-                log_reminder_scheduler_error(&app, "Could not lock database for final reminder delivery check");
+                log_app_diagnostic(&app, "reminder-scheduler", "Could not lock database for final reminder delivery check");
                 (false, true)
             };
             let _ = app.emit("reminder-delivery-status", notice.clone());
