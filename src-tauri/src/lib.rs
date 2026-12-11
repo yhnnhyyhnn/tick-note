@@ -1844,6 +1844,40 @@ fn ensure_restore_source_is_not_live_database(
     if canonical_source == canonical_live {
         return Err("Cannot restore from the active database file".to_string());
     }
+
+    let source_metadata = std::fs::metadata(&canonical_source).map_err(|e| e.to_string())?;
+    let live_metadata = std::fs::metadata(&canonical_live).map_err(|e| e.to_string())?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if source_metadata.dev() == live_metadata.dev()
+            && source_metadata.ino() == live_metadata.ino()
+        {
+            return Err("Cannot restore from the active database file".to_string());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if let (
+            Some(source_volume),
+            Some(live_volume),
+            Some(source_index),
+            Some(live_index),
+        ) = (
+            source_metadata.volume_serial_number(),
+            live_metadata.volume_serial_number(),
+            source_metadata.file_index(),
+            live_metadata.file_index(),
+        ) {
+            if source_volume == live_volume && source_index == live_index {
+                return Err("Cannot restore from the active database file".to_string());
+            }
+        }
+    }
+
     Ok(canonical_source)
 }
 
@@ -3516,6 +3550,21 @@ mod restore_path_safety_tests {
         let result = ensure_restore_source_is_not_live_database(&live, &live);
 
         assert_eq!(result.unwrap_err(), "Cannot restore from the active database file");
+        std::fs::remove_file(live).unwrap();
+    }
+
+    #[test]
+    fn hard_link_to_active_database_is_rejected() {
+        let live = unique_path("hardlink-target");
+        let alias = unique_path("hardlink-alias");
+        std::fs::write(&live, b"live database").unwrap();
+        std::fs::hard_link(&live, &alias)
+            .expect("the test filesystem must support hard links");
+
+        let result = ensure_restore_source_is_not_live_database(&alias, &live);
+
+        assert_eq!(result.unwrap_err(), "Cannot restore from the active database file");
+        std::fs::remove_file(alias).unwrap();
         std::fs::remove_file(live).unwrap();
     }
 
