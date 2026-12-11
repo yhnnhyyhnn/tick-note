@@ -1,7 +1,7 @@
 mod storage;
 
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -765,6 +765,106 @@ fn get_dashboard_stats(db: State<'_, storage::DbState>) -> Result<DashboardStats
             overdue: row.get(3)?, completed_this_week: row.get(4)?,
         }),
     ).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct HistoricalAnalyticsDay {
+    start: i64,
+    end: i64,
+}
+
+#[derive(Serialize)]
+struct HistoricalAnalyticsPoint {
+    start: i64,
+    end: i64,
+    completed_count: Option<i64>,
+    overdue_count: Option<i64>,
+    is_partial: bool,
+}
+
+#[derive(Serialize)]
+struct HistoricalAnalytics {
+    tracking_started_at: i64,
+    points: Vec<HistoricalAnalyticsPoint>,
+}
+
+#[tauri::command]
+fn get_historical_task_analytics(
+    db: State<'_, storage::DbState>,
+    days: Vec<HistoricalAnalyticsDay>,
+) -> Result<HistoricalAnalytics, String> {
+    if days.len() > 31 {
+        return Err("At most 31 analytics days can be requested".to_string());
+    }
+    if days.iter().any(|day| day.end <= day.start) {
+        return Err("Analytics day boundaries must be increasing".to_string());
+    }
+
+    let connection = db.0.lock().map_err(|error| error.to_string())?;
+    let tracking_started_at: i64 = connection.query_row(
+        "SELECT CAST(value AS INTEGER) FROM task_history_metadata WHERE key = 'tracking_started_at'",
+        [],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+
+    let mut points = Vec::with_capacity(days.len());
+    for day in days {
+        if day.end <= tracking_started_at {
+            points.push(HistoricalAnalyticsPoint {
+                start: day.start,
+                end: day.end,
+                completed_count: None,
+                overdue_count: None,
+                is_partial: false,
+            });
+            continue;
+        }
+
+        let effective_start = day.start.max(tracking_started_at);
+        let completed_count: i64 = connection.query_row(
+            "WITH ordered AS (
+                SELECT task_id, event_type, status, occurred_at,
+                    LAG(status) OVER (PARTITION BY task_id ORDER BY occurred_at, sequence) AS previous_status
+                FROM task_state_history
+                WHERE occurred_at < ?1
+            )
+            SELECT COUNT(*) FROM ordered
+            WHERE occurred_at >= ?2
+              AND event_type <> 'baseline'
+              AND status = 'completed'
+              AND (previous_status IS NULL OR previous_status <> 'completed')",
+            params![day.end, effective_start],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+
+        let overdue_count: i64 = connection.query_row(
+            "WITH latest AS (
+                SELECT status, due_at, deleted_at, archived_at,
+                    ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY occurred_at DESC, sequence DESC) AS row_number
+                FROM task_state_history
+                WHERE occurred_at < ?1
+            )
+            SELECT COUNT(*) FROM latest
+            WHERE row_number = 1
+              AND status IN ('todo', 'in_progress')
+              AND due_at IS NOT NULL
+              AND due_at < ?1
+              AND deleted_at IS NULL
+              AND archived_at IS NULL",
+            params![day.end],
+            |row| row.get(0),
+        ).map_err(|error| error.to_string())?;
+
+        points.push(HistoricalAnalyticsPoint {
+            start: day.start,
+            end: day.end,
+            completed_count: Some(completed_count),
+            overdue_count: Some(overdue_count),
+            is_partial: day.start < tracking_started_at,
+        });
+    }
+
+    Ok(HistoricalAnalytics { tracking_started_at, points })
 }
 
 #[derive(Serialize, Clone)]
@@ -1642,7 +1742,7 @@ pub fn run() {
             open_task_from_reminder,
             snooze_reminder_occurrence,
             close_current_window,
-            get_dashboard_stats,
+            get_dashboard_stats,\n            get_historical_task_analytics,
             create_reminder,
             list_reminders,
             set_reminder_enabled,
