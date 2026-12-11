@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -31,6 +31,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 5 {
         connection.execute_batch(include_str!("../migrations/0005_task_state_history.sql"))?;
+        version = 5;
+    }
+    if version < 6 {
+        connection.execute_batch(include_str!("../migrations/0006_note_window_monitor_scale.sql"))?;
     }
     Ok(())
 }
@@ -79,6 +83,11 @@ mod tests {
         assert_eq!(title, "Keep this task");
         assert_eq!(table_count, 1);
         assert_eq!(snooze_table_count, 1);
+        let scale_factor_column_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('note_windows') WHERE name = 'scale_factor'",
+            [], |row| row.get(0),
+        ).expect("note window scale column should be queryable");
+        assert_eq!(scale_factor_column_count, 1);
         let note_tags_table_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'note_tags'",
             [], |row| row.get(0),
@@ -332,4 +341,39 @@ mod tests {
         );
         assert!(result.is_err(), "task status constraint should reject unknown values");
     }
+    #[test]
+    fn v5_database_migration_adds_monitor_scale_without_losing_window_geometry() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_reminder_delivery_state.sql"),
+            include_str!("../migrations/0003_reminder_snooze.sql"),
+            include_str!("../migrations/0004_note_categories_tags.sql"),
+            include_str!("../migrations/0005_task_state_history.sql"),
+        ] {
+            connection.execute_batch(migration).expect("v5 schema should initialize");
+        }
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('note-geometry', 'Keep geometry', 1, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO note_windows (id, note_id, x, y, width, height, monitor_id, updated_at) VALUES ('window-geometry', 'note-geometry', -1200, 80, 360, 300, 'DISPLAY2', 1)",
+            [],
+        ).unwrap();
+
+        migrate(&connection).expect("v5 database should upgrade to v6");
+
+        let (x, y, monitor_id, scale_factor): (Option<f64>, Option<f64>, Option<String>, f64) =
+            connection.query_row(
+                "SELECT x, y, monitor_id, scale_factor FROM note_windows WHERE note_id = 'note-geometry'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).unwrap();
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 6);
+        assert_eq!((x, y, monitor_id.as_deref()), (Some(-1200.0), Some(80.0), Some("DISPLAY2")));
+        assert_eq!(scale_factor, 1.0, "legacy window positions receive a safe default scale");
+    }
+
 }

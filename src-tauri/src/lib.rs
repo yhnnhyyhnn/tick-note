@@ -29,6 +29,167 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
+#[derive(Clone, Debug)]
+struct NoteMonitorWorkArea {
+    id: Option<String>,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale_factor: f64,
+    is_primary: bool,
+}
+
+fn note_monitor_work_areas(app: &AppHandle) -> Vec<NoteMonitorWorkArea> {
+    let primary = app.primary_monitor().ok().flatten();
+    let primary_name = primary.as_ref().and_then(|monitor| monitor.name().cloned());
+    let primary_position = primary.as_ref().map(|monitor| {
+        (monitor.position().x, monitor.position().y)
+    });
+    app.available_monitors().unwrap_or_default().into_iter().map(|monitor| {
+        let area = monitor.work_area();
+        let is_primary = match (&primary_name, primary_position) {
+            (Some(name), _) => monitor.name() == Some(name),
+            (_, Some((x, y))) => monitor.position().x == x && monitor.position().y == y,
+            _ => false,
+        };
+        NoteMonitorWorkArea {
+            id: monitor.name().cloned(),
+            x: area.position.x as f64,
+            y: area.position.y as f64,
+            width: area.size.width as f64,
+            height: area.size.height as f64,
+            scale_factor: valid_monitor_scale(monitor.scale_factor()),
+            is_primary,
+        }
+    }).collect()
+}
+
+fn valid_monitor_scale(scale_factor: f64) -> f64 {
+    if scale_factor.is_finite() && scale_factor > 0.0 { scale_factor } else { 1.0 }
+}
+
+fn rectangle_intersection_area(
+    x: f64, y: f64, width: f64, height: f64, monitor: &NoteMonitorWorkArea,
+) -> f64 {
+    let left = x.max(monitor.x);
+    let top = y.max(monitor.y);
+    let right = (x + width).min(monitor.x + monitor.width);
+    let bottom = (y + height).min(monitor.y + monitor.height);
+    (right - left).max(0.0) * (bottom - top).max(0.0)
+}
+
+fn clamp_window_axis(origin: f64, extent: f64, area_origin: f64, area_extent: f64) -> f64 {
+    if !origin.is_finite() || !extent.is_finite() || !area_origin.is_finite()
+        || !area_extent.is_finite() || area_extent <= 0.0 || extent <= 0.0 {
+        return area_origin;
+    }
+    let visible = 80.0_f64.min(area_extent);
+    if extent <= area_extent {
+        origin.clamp(area_origin, area_origin + area_extent - extent)
+    } else {
+        origin.clamp(area_origin - extent + visible, area_origin + area_extent - visible)
+    }
+}
+
+fn centered_window_origin(area_origin: f64, area_extent: f64, window_extent: f64) -> f64 {
+    area_origin + ((area_extent - window_extent).max(0.0) / 2.0)
+}
+
+fn resolve_saved_note_window_position(
+    x: Option<f64>,
+    y: Option<f64>,
+    width: f64,
+    height: f64,
+    saved_monitor_id: Option<&str>,
+    saved_scale_factor: f64,
+    monitors: &[NoteMonitorWorkArea],
+) -> Option<(f64, f64)> {
+    let (x, y) = (x?, y?);
+    if !x.is_finite() || !y.is_finite() || monitors.is_empty() {
+        return None;
+    }
+    let width = if width.is_finite() && width > 0.0 { width } else { 360.0 };
+    let height = if height.is_finite() && height > 0.0 { height } else { 300.0 };
+    let primary = monitors.iter().find(|monitor| monitor.is_primary).unwrap_or(&monitors[0]);
+
+    let (monitor, physical_x, physical_y) = if let Some(saved_id) = saved_monitor_id {
+        if let Some(monitor) = monitors.iter().find(|monitor| monitor.id.as_deref() == Some(saved_id)) {
+            let scale = valid_monitor_scale(saved_scale_factor);
+            (monitor, x * scale, y * scale)
+        } else {
+            let scale = primary.scale_factor;
+            (
+                primary,
+                centered_window_origin(primary.x, primary.width, width * scale),
+                centered_window_origin(primary.y, primary.height, height * scale),
+            )
+        }
+    } else {
+        // Older databases did not persist a monitor identity. Try each connected
+        // monitor's scale factor and keep the candidate with the largest visible area.
+        let legacy_scale = if saved_scale_factor.is_finite() && saved_scale_factor > 1.0 {
+            Some(saved_scale_factor)
+        } else {
+            None
+        };
+        let candidate = monitors.iter().map(|monitor| {
+            let scale = legacy_scale.unwrap_or(monitor.scale_factor);
+            let px = x * scale;
+            let py = y * scale;
+            let area = rectangle_intersection_area(
+                px, py, width * scale, height * scale, monitor,
+            );
+            (monitor, px, py, area)
+        }).max_by(|left, right| left.3.total_cmp(&right.3));
+        match candidate {
+            Some((monitor, px, py, area)) if area > 0.0 => (monitor, px, py),
+            _ => {
+                let scale = primary.scale_factor;
+                (
+                    primary,
+                    centered_window_origin(primary.x, primary.width, width * scale),
+                    centered_window_origin(primary.y, primary.height, height * scale),
+                )
+            }
+        }
+    };
+
+    let scale = monitor.scale_factor;
+    let physical_width = width * scale;
+    let physical_height = height * scale;
+    let clamped_x = clamp_window_axis(physical_x, physical_width, monitor.x, monitor.width);
+    let clamped_y = clamp_window_axis(physical_y, physical_height, monitor.y, monitor.height);
+    Some((clamped_x, clamped_y))
+}
+
+fn recover_existing_note_window_position(window: &tauri::WebviewWindow, app: &AppHandle) {
+    let monitors = note_monitor_work_areas(app);
+    if monitors.is_empty() {
+        return;
+    }
+    let Ok(position) = window.outer_position() else { return; };
+    let Ok(size) = window.outer_size() else { return; };
+    let x = position.x as f64;
+    let y = position.y as f64;
+    let width = size.width as f64;
+    let height = size.height as f64;
+
+    let candidate = monitors.iter().map(|monitor| {
+        (monitor, rectangle_intersection_area(x, y, width, height, monitor))
+    }).max_by(|left, right| left.1.total_cmp(&right.1));
+    let monitor = match candidate {
+        Some((monitor, area)) if area > 0.0 => monitor,
+        _ => monitors.iter().find(|monitor| monitor.is_primary).unwrap_or(&monitors[0]),
+    };
+    let restored_x = clamp_window_axis(x, width, monitor.x, monitor.width);
+    let restored_y = clamp_window_axis(y, height, monitor.y, monitor.height);
+    let _ = window.set_position(tauri::PhysicalPosition::new(
+        restored_x.round() as i32,
+        restored_y.round() as i32,
+    ));
+}
+
 #[tauri::command]
 fn create_note_window(
     app: AppHandle,
@@ -38,7 +199,7 @@ fn create_note_window(
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{id}");
     let now = now_unix();
-    let (x, y, width, height, always_on_top) = {
+    let (x, y, width, height, always_on_top, monitor_id, saved_scale_factor) = {
         let connection = db.0.lock().map_err(|e| e.to_string())?;
         connection.execute(
             "INSERT OR IGNORE INTO notes (id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at) VALUES (?1, '', '', 'freeform', 'cream', 0.94, 14, ?2, ?2)",
@@ -58,7 +219,7 @@ fn create_note_window(
             params![now, id],
         ).map_err(|e| e.to_string())?;
         connection.query_row(
-            "SELECT x, y, width, height, always_on_top FROM note_windows WHERE note_id = ?1",
+            "SELECT x, y, width, height, always_on_top, monitor_id, scale_factor FROM note_windows WHERE note_id = ?1",
             params![id],
             |row| Ok((
                 row.get::<_, Option<f64>>(0)?,
@@ -66,6 +227,8 @@ fn create_note_window(
                 row.get::<_, f64>(2)?,
                 row.get::<_, f64>(3)?,
                 row.get::<_, bool>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, f64>(6)?,
             )),
         ).map_err(|e| e.to_string())?
     };
@@ -74,6 +237,7 @@ fn create_note_window(
         // Hidden note webviews keep their Vue state alive. Refresh from SQLite before
         // showing the existing surface so edits made elsewhere cannot remain stale.
         existing.emit("refresh-note-window", ()).map_err(|e| e.to_string())?;
+        recover_existing_note_window_position(&existing, &app);
         existing.show().map_err(|e| e.to_string())?;
         existing.set_focus().map_err(|e| e.to_string())?;
         return Ok(label);
@@ -92,12 +256,19 @@ fn create_note_window(
     .always_on_top(always_on_top)
     .skip_taskbar(true)
     .resizable(true)
-    .visible(true);
-    let builder = match (x, y) {
-        (Some(x), Some(y)) => builder.position(x, y),
-        _ => builder,
-    };
-    builder.build().map_err(|e| e.to_string())?;
+    .visible(false);
+    let monitors = note_monitor_work_areas(&app);
+    let restored_position = resolve_saved_note_window_position(
+        x, y, width, height, monitor_id.as_deref(), saved_scale_factor, &monitors,
+    );
+    let window = builder.build().map_err(|e| e.to_string())?;
+    if let Some((x, y)) = restored_position {
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            x.round() as i32,
+            y.round() as i32,
+        ));
+    }
+    window.show().map_err(|e| e.to_string())?;
 
     Ok(label)
 }
@@ -1555,7 +1726,10 @@ fn hide_current_window(
 
 fn persist_note_window(window: &tauri::Window) {
     let Some(note_id) = window.label().strip_prefix("note-") else { return; };
-    let scale = window.scale_factor().unwrap_or(1.0);
+    let current_monitor = window.current_monitor().ok().flatten();
+    let scale = current_monitor.as_ref().map(|monitor| monitor.scale_factor())
+        .unwrap_or_else(|| window.scale_factor().unwrap_or(1.0));
+    let monitor_id = current_monitor.as_ref().and_then(|monitor| monitor.name().cloned());
     let position = window.outer_position().ok().map(|p| p.to_logical::<f64>(scale));
     let size = window.outer_size().ok().map(|s| s.to_logical::<f64>(scale));
     let (x, y) = position.map(|p| (Some(p.x), Some(p.y))).unwrap_or((None, None));
@@ -1563,8 +1737,8 @@ fn persist_note_window(window: &tauri::Window) {
     let state = window.state::<storage::DbState>();
     if let Ok(connection) = state.0.lock() {
         let _ = connection.execute(
-            "UPDATE note_windows SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5 WHERE note_id = ?6",
-            params![x, y, width, height, now_unix(), note_id],
+            "UPDATE note_windows SET x = ?1, y = ?2, width = ?3, height = ?4, updated_at = ?5, monitor_id = ?6, scale_factor = ?7 WHERE note_id = ?8",
+            params![x, y, width, height, now_unix(), monitor_id, scale, note_id],
         );
     };
 }
@@ -2531,5 +2705,99 @@ mod historical_task_analytics_tests {
         assert!(query_historical_task_analytics(&connection, (0..32).map(|day| {
             HistoricalAnalyticsDay { start: day, end: day + 1 }
         }).collect()).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod note_window_monitor_restore_tests {
+    use super::{
+        clamp_window_axis, resolve_saved_note_window_position, NoteMonitorWorkArea,
+    };
+
+    fn monitor(
+        id: &str, x: f64, y: f64, width: f64, height: f64, scale_factor: f64, is_primary: bool,
+    ) -> NoteMonitorWorkArea {
+        NoteMonitorWorkArea {
+            id: Some(id.to_string()),
+            x, y, width, height, scale_factor, is_primary,
+        }
+    }
+
+    #[test]
+    fn preserves_negative_coordinates_when_the_original_left_monitor_is_connected() {
+        let monitors = vec![
+            monitor("DISPLAY2", -1920.0, 0.0, 1920.0, 1040.0, 1.0, false),
+            monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.0, true),
+        ];
+        let position = resolve_saved_note_window_position(
+            Some(-1800.0), Some(100.0), 360.0, 300.0,
+            Some("DISPLAY2"), 1.0, &monitors,
+        ).unwrap();
+        assert_eq!(position, (-1800.0, 100.0));
+    }
+
+    #[test]
+    fn removed_monitor_rehomes_the_window_to_the_primary_work_area() {
+        let monitors = vec![monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.0, true)];
+        let position = resolve_saved_note_window_position(
+            Some(-1800.0), Some(100.0), 360.0, 300.0,
+            Some("DISPLAY2"), 1.25, &monitors,
+        ).unwrap();
+        assert_eq!(position, (780.0, 370.0));
+    }
+
+    #[test]
+    fn partially_visible_saved_window_is_clamped_back_inside_work_area() {
+        let monitors = vec![monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.0, true)];
+        let position = resolve_saved_note_window_position(
+            Some(1850.0), Some(900.0), 360.0, 300.0,
+            Some("DISPLAY1"), 1.0, &monitors,
+        ).unwrap();
+        assert_eq!(position, (1560.0, 740.0));
+    }
+
+    #[test]
+    fn mixed_dpi_restore_converts_saved_logical_coordinates_using_saved_scale() {
+        let monitors = vec![
+            monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1080.0, 1.0, true),
+            monitor("DISPLAY2", 1920.0, 0.0, 2560.0, 1440.0, 1.25, false),
+        ];
+        let position = resolve_saved_note_window_position(
+            Some(1400.0), Some(100.0), 360.0, 300.0,
+            Some("DISPLAY2"), 1.5, &monitors,
+        ).unwrap();
+        assert_eq!(position, (2100.0, 150.0));
+    }
+
+    #[test]
+    fn legacy_position_without_monitor_id_uses_the_connected_monitor_with_most_overlap() {
+        let monitors = vec![
+            monitor("DISPLAY2", -1920.0, 0.0, 1920.0, 1040.0, 1.0, false),
+            monitor("DISPLAY1", 0.0, 0.0, 1920.0, 1040.0, 1.5, true),
+        ];
+        let position = resolve_saved_note_window_position(
+            Some(-1800.0), Some(100.0), 360.0, 300.0,
+            None, 1.0, &monitors,
+        ).unwrap();
+        assert_eq!(position, (-1800.0, 100.0));
+    }
+
+    #[test]
+    fn oversized_window_keeps_a_minimum_visible_strip() {
+        let origin = clamp_window_axis(-1000.0, 500.0, 0.0, 100.0);
+        assert_eq!(origin, -420.0);
+        assert_eq!(origin + 500.0, 80.0);
+    }
+
+    #[test]
+    fn no_connected_monitor_leaves_saved_position_unmodified_for_native_fallback() {
+        assert_eq!(
+            resolve_saved_note_window_position(
+                Some(10.0), Some(20.0), 360.0, 300.0,
+                Some("DISPLAY1"), 1.0, &[],
+            ),
+            None,
+        );
     }
 }
