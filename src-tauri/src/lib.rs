@@ -650,18 +650,28 @@ fn update_task_status(
     tx.commit().map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn soft_delete_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
-    let now = now_unix();
-    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
-    let tx = connection.transaction().map_err(|e| e.to_string())?;
+fn soft_delete_task_record(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    now: i64,
+) -> Result<(), String> {
     let changed = tx.execute(
         "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
         params![now, id],
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Task not found or already deleted".to_string()); }
-    tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
-        .map_err(|e| e.to_string())?;
+
+    // The scheduler excludes deleted tasks. Preserve reminder.is_enabled so a
+    // manually paused reminder stays paused when the task is restored.
+    // Executions already waiting for delivery must not replay after restoration.
+    tx.execute(
+        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_deleted' WHERE delivery_status = 'pending' AND reminder_id IN (SELECT id FROM reminders WHERE task_id = ?1)",
+        params![id],
+    ).map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?2 AND e.error_code = 'task_deleted')",
+        params![now, id],
+    ).map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
         params![id],
@@ -670,6 +680,14 @@ fn soft_delete_task(db: State<'_, storage::DbState>, id: String) -> Result<(), S
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'deleted', ?3, '{}')",
         params![uuid::Uuid::new_v4().to_string(), id, now],
     ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn soft_delete_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    soft_delete_task_record(&tx, &id, now_unix())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -689,20 +707,31 @@ fn list_deleted_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>
     Ok(tasks)
 }
 
-#[tauri::command]
-fn restore_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
-    let now = now_unix();
-    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
-    let tx = connection.transaction().map_err(|e| e.to_string())?;
+fn restore_task_record(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    now: i64,
+) -> Result<(), String> {
     let changed = tx.execute(
         "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
         params![now, id],
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Deleted task not found".to_string()); }
+
+    // Keep the enabled/disabled preference that existed before deletion. Only
+    // turn off enabled schedules whose next occurrence expired while deleted.
     tx.execute(
-        "UPDATE reminders SET is_enabled = 1, updated_at = ?1 WHERE task_id = ?2 AND next_fire_at IS NOT NULL AND next_fire_at > ?1 AND (SELECT status FROM tasks WHERE id = ?2) IN ('todo', 'in_progress')",
+        "UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2 AND is_enabled = 1 AND (next_fire_at IS NULL OR next_fire_at <= ?1) AND (SELECT status FROM tasks WHERE id = ?2) IN ('todo', 'in_progress')",
         params![now, id],
     ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn restore_task(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    restore_task_record(&tx, &id, now_unix())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -2927,3 +2956,107 @@ mod archived_reminder_scheduler_tests {
         assert_eq!(ready_tasks_after_restore.len(), 2);
     }
 }
+
+
+#[cfg(test)]
+mod task_delete_reminder_state_tests {
+    use super::{due_reminder_query, ready_reminder_query, restore_task_record, soft_delete_task_record};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn delete_and_restore_preserve_manual_pause_and_cancel_stale_delivery() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('task-restore', 'Restore', 'todo', 1, 1)",
+            [],
+        ).unwrap();
+
+        for (id, enabled, next_fire_at) in [
+            ("future-enabled", 1, 300),
+            ("future-paused", 0, 300),
+            ("expired-enabled", 1, 100),
+        ] {
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, 'task-restore', 'at_time', ?3, ?2, ?3, 1, 1)",
+                params![id, enabled, next_fire_at],
+            ).unwrap();
+        }
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES ('pending-execution', 'future-enabled', '200', 200, 200, 'pending')",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES ('pending-execution', 0, 200, 200)",
+            [],
+        ).unwrap();
+
+        {
+            let tx = connection.transaction().unwrap();
+            soft_delete_task_record(&tx, "task-restore", 200).unwrap();
+            tx.commit().unwrap();
+        }
+        let enabled_during_delete: Vec<(String, bool)> = {
+            let mut statement = connection.prepare(
+                "SELECT id, is_enabled FROM reminders WHERE task_id = 'task-restore' ORDER BY id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(enabled_during_delete, vec![
+            ("expired-enabled".to_string(), true),
+            ("future-enabled".to_string(), true),
+            ("future-paused".to_string(), false),
+        ]);
+        let execution_state: (String, Option<i64>) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.id = 'pending-execution'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(execution_state, ("skipped".to_string(), None));
+
+        let due_query = due_reminder_query();
+        let due_while_deleted: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM ({due_query})"), params![400], |row| row.get(0),
+        ).unwrap();
+        let ready_query = ready_reminder_query();
+        let ready_while_deleted: i64 = connection.query_row(
+            &format!("SELECT COUNT(*) FROM ({ready_query})"), params![400], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(due_while_deleted, 0);
+        assert_eq!(ready_while_deleted, 0);
+
+        {
+            let tx = connection.transaction().unwrap();
+            restore_task_record(&tx, "task-restore", 250).unwrap();
+            tx.commit().unwrap();
+        }
+        let restored_states: Vec<(String, bool)> = {
+            let mut statement = connection.prepare(
+                "SELECT id, is_enabled FROM reminders WHERE task_id = 'task-restore' ORDER BY id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(restored_states, vec![
+            ("expired-enabled".to_string(), false),
+            ("future-enabled".to_string(), true),
+            ("future-paused".to_string(), false),
+        ]);
+
+        let due_after_restore: Vec<String> = {
+            let mut statement = connection.prepare(&due_query).unwrap();
+            statement.query_map(params![400], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        let ready_after_restore: Vec<String> = {
+            let mut statement = connection.prepare(&ready_query).unwrap();
+            statement.query_map(params![400], |row| row.get(1)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        assert_eq!(due_after_restore, vec!["future-enabled"]);
+        assert!(ready_after_restore.is_empty(), "a pending execution skipped on deletion must not replay after restore");
+    }
+}
+
