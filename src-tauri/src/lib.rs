@@ -190,6 +190,31 @@ fn recover_existing_note_window_position(window: &tauri::WebviewWindow, app: &Ap
     ));
 }
 
+fn persist_note_window_visible_state(
+    db: &storage::DbState,
+    note_id: &str,
+) -> Result<(), String> {
+    let connection = db.0.lock().map_err(|error| format!("Failed to lock database to persist note visibility: {error}"))?;
+    persist_note_window_visible(&connection, note_id)
+}
+
+fn rollback_note_window_show(
+    window: &tauri::WebviewWindow,
+    primary_error: String,
+) -> String {
+    match window.hide() {
+        Ok(()) => primary_error,
+        Err(hide_error) => match window.destroy() {
+            Ok(()) => format!(
+                "{primary_error}; additionally failed to hide the native note window ({hide_error}), so it was destroyed"
+            ),
+            Err(destroy_error) => format!(
+                "{primary_error}; failed to hide the native note window ({hide_error}) and destroy it ({destroy_error})"
+            ),
+        },
+    }
+}
+
 #[tauri::command]
 fn create_note_window(
     app: AppHandle,
@@ -211,13 +236,16 @@ fn create_note_window(
         ).map_err(|e| e.to_string())?;
         if !active { return Err("便签已归档或已移入回收站".to_string()); }
         connection.execute(
-            "INSERT OR IGNORE INTO note_windows (id, note_id, updated_at) VALUES (?1, ?2, ?3)",
+            "INSERT OR IGNORE INTO note_windows (id, note_id, is_hidden, updated_at) VALUES (?1, ?2, 1, ?3)",
             params![uuid::Uuid::new_v4().to_string(), id, now],
         ).map_err(|e| e.to_string())?;
-        connection.execute(
-            "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
+        let changed = connection.execute(
+            "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
             params![now, id],
         ).map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err(format!("便签窗口状态不存在，无法安全打开便签 {id}"));
+        }
         connection.query_row(
             "SELECT x, y, width, height, always_on_top, monitor_id, scale_factor FROM note_windows WHERE note_id = ?1",
             params![id],
@@ -236,10 +264,19 @@ fn create_note_window(
     if let Some(existing) = app.get_webview_window(&label) {
         // Hidden note webviews keep their Vue state alive. Refresh from SQLite before
         // showing the existing surface so edits made elsewhere cannot remain stale.
-        existing.emit("refresh-note-window", ()).map_err(|e| e.to_string())?;
+        if let Err(error) = existing.emit("refresh-note-window", ()) {
+            return Err(rollback_note_window_show(&existing, error.to_string()));
+        }
         recover_existing_note_window_position(&existing, &app);
-        existing.show().map_err(|e| e.to_string())?;
-        existing.set_focus().map_err(|e| e.to_string())?;
+        if let Err(error) = existing.show() {
+            return Err(rollback_note_window_show(&existing, error.to_string()));
+        }
+        if let Err(error) = persist_note_window_visible_state(&db, &id) {
+            return Err(rollback_note_window_show(&existing, error));
+        }
+        if let Err(error) = existing.set_focus() {
+            eprintln!("Tick Note: note window {id} was shown but could not be focused: {error}");
+        }
         return Ok(label);
     }
 
@@ -268,7 +305,12 @@ fn create_note_window(
             y.round() as i32,
         ));
     }
-    window.show().map_err(|e| e.to_string())?;
+    if let Err(error) = window.show() {
+        return Err(rollback_note_window_show(&window, error.to_string()));
+    }
+    if let Err(error) = persist_note_window_visible_state(&db, &id) {
+        return Err(rollback_note_window_show(&window, error));
+    }
 
     Ok(label)
 }
@@ -4186,5 +4228,68 @@ mod note_window_recovery_error_tests {
     #[test]
     fn recovery_failure_summary_is_empty_for_no_failures() {
         assert_eq!(format_note_window_recovery_failures(&[]), "");
+    }
+}
+
+
+#[cfg(test)]
+mod note_window_visibility_persistence_tests {
+    use super::persist_note_window_visible;
+    use crate::storage;
+    use rusqlite::Connection;
+    use std::path::Path;
+
+    fn add_hidden_note_window(connection: &Connection) {
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('visibility-note', 'Visibility note', 1, 1)",
+            [],
+        ).expect("note should be inserted");
+        connection.execute(
+            "INSERT INTO note_windows (id, note_id, is_hidden, updated_at) VALUES ('visibility-window', 'visibility-note', 1, 1)",
+            [],
+        ).expect("hidden window state should be inserted");
+    }
+
+    #[test]
+    fn note_visibility_is_persisted_only_after_native_show_succeeds() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_hidden_note_window(&connection);
+
+        let before: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'visibility-note'",
+            [],
+            |row| row.get(0),
+        ).expect("initial visibility should be readable");
+        assert!(before);
+
+        persist_note_window_visible(&connection, "visibility-note")
+            .expect("visible state should persist after successful show");
+
+        let after: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'visibility-note'",
+            [],
+            |row| row.get(0),
+        ).expect("updated visibility should be readable");
+        assert!(!after);
+    }
+
+    #[test]
+    fn failed_visibility_persistence_keeps_note_marked_hidden() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_hidden_note_window(&connection);
+        connection.execute_batch(
+            "CREATE TRIGGER fail_note_visibility_update
+             BEFORE UPDATE OF is_hidden ON note_windows
+             BEGIN SELECT RAISE(ABORT, 'forced visibility failure'); END;",
+        ).expect("failure trigger should be installed");
+
+        assert!(persist_note_window_visible(&connection, "visibility-note").is_err());
+
+        let hidden: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'visibility-note'",
+            [],
+            |row| row.get(0),
+        ).expect("visibility should remain readable");
+        assert!(hidden);
     }
 }
