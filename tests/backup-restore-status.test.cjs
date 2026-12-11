@@ -15,3 +15,20 @@ test("reports partial window recovery as success with warnings", () => {
   assert.match(status, /note-a: webview creation failed/);
   assert.doesNotMatch(status, /恢复失败/);
 });
+
+test("reports cache refresh failure without claiming the restore failed", () => {
+  const status = getBackupRestoreStatus([], "tasks could not be loaded");
+  assert.match(status, /^备份数据已恢复/);
+  assert.match(status, /管理中心数据刷新失败：tasks could not be loaded/);
+  assert.doesNotMatch(status, /恢复失败/);
+});
+
+test("reports both window and cache refresh warnings after restore", () => {
+  const status = getBackupRestoreStatus(
+    ["note-a: webview creation failed"],
+    "tasks could not be loaded"
+  );
+  assert.match(status, /note-a: webview creation failed/);
+  assert.match(status, /管理中心数据刷新失败：tasks could not be loaded/);
+  assert.doesNotMatch(status, /恢复失败/);
+});
