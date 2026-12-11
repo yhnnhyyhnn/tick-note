@@ -600,13 +600,17 @@ async function importBackup() {
     const result = await invoke<BackupRestoreResult>("restore_database", { sourcePath });
     // The database restore has committed even when native note-window recovery
     // reports warnings. Refresh all management-center caches in either case.
-    await Promise.all([
-      loadNotes(), loadTasks(), loadCategories(), loadTags(),
-      loadTaskTagLinks(), loadReminders(), loadDashboardStats()
-    ]);
     selectedTaskId.value = "";
     cancelTaskEdit();
-    backupStatus.value = getBackupRestoreStatus(result.warnings ?? []);
+    try {
+      await Promise.all([
+        loadNotes(), loadTasks(), loadCategories(), loadTags(),
+        loadTaskTagLinks(), loadReminders(), loadDashboardStats()
+      ]);
+      backupStatus.value = getBackupRestoreStatus(result.warnings ?? []);
+    } catch (refreshError) {
+      backupStatus.value = getBackupRestoreStatus(result.warnings ?? [], String(refreshError));
+    }
   } catch (error) { backupStatus.value = "恢复失败：" + String(error); }
 }
 async function createTask() {
