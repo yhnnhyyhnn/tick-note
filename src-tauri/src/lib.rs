@@ -2038,8 +2038,22 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
 
     // Existing hidden note webviews still hold their pre-restore content in memory.
     // Destroy them so a later reopen always reads the restored database.
-    for window in note_windows { let _ = window.destroy(); }
-    restore_note_windows(&app);
+    let mut recovery_failures = Vec::new();
+    for window in note_windows {
+        let label = window.label().to_string();
+        if let Err(error) = window.destroy() {
+            recovery_failures.push((label, error.to_string()));
+        }
+    }
+    if let Err(error) = restore_note_windows(&app) {
+        recovery_failures.push(("note-window recreation".to_string(), error));
+    }
+    if !recovery_failures.is_empty() {
+        return Err(format!(
+            "备份数据已成功恢复，但便签窗口清理/重建过程中发生错误：{}",
+            format_note_window_recovery_failures(&recovery_failures),
+        ));
+    }
     Ok(())
 }
 
@@ -2224,21 +2238,37 @@ fn list_visible_note_window_ids(connection: &rusqlite::Connection) -> Result<Vec
     Ok(note_ids)
 }
 
+fn format_note_window_recovery_failures(failures: &[(String, String)]) -> String {
+    failures.iter()
+        .map(|(note_id, error)| format!("{note_id}: {error}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
     let note_ids = {
         let state = app.state::<storage::DbState>();
         let connection = state.0.lock()
-            .map_err(|error| format!("Failed to lock database for startup note restore: {error}"))?;
+            .map_err(|error| format!("Failed to lock database for note-window restore: {error}"))?;
         list_visible_note_window_ids(&connection)?
     };
+    let mut failures = Vec::new();
     for note_id in note_ids {
         let state = app.state::<storage::DbState>();
         if let Err(error) = create_note_window(app.clone(), state, Some(note_id.clone())) {
             // One damaged/unavailable note must not prevent other visible notes from restoring.
-            eprintln!("Tick Note: failed to restore note window {note_id}: {error}");
+            failures.push((note_id, error));
         }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Failed to restore {} note window(s): {}",
+            failures.len(),
+            format_note_window_recovery_failures(&failures),
+        ))
+    }
 }
 
 fn show_tasks_center(app: AppHandle) -> Result<(), String> {
