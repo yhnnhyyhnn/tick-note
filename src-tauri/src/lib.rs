@@ -1755,7 +1755,6 @@ fn write_backup_atomically(
         .to_string_lossy();
     let token = uuid::Uuid::new_v4().to_string();
     let temporary = parent.join(format!(".{file_name}.{token}.tmp"));
-    let previous = parent.join(format!(".{file_name}.{token}.previous"));
     let temporary_sql_path = temporary.to_string_lossy().to_string();
 
     if let Err(error) = connection.execute("VACUUM INTO ?1", params![temporary_sql_path]) {
@@ -2609,6 +2608,19 @@ mod backup_restore_tests {
 
         assert_eq!(std::fs::read(&destination).expect("destination should exist"), b"new verified backup");
         assert!(!temporary.exists(), "temporary file should have been moved");
+        std::fs::remove_dir_all(&directory).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn backup_replacement_failure_preserves_existing_destination() {
+        let directory = std::env::temp_dir().join(format!("tick-note-backup-failure-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let destination = directory.join("backup.sqlite");
+        let missing_temporary = directory.join(".missing.tmp");
+        std::fs::write(&destination, b"previous valid backup").expect("old backup should be written");
+
+        assert!(replace_backup_file(&missing_temporary, &destination).is_err());
+        assert_eq!(std::fs::read(&destination).expect("old backup should remain"), b"previous valid backup");
         std::fs::remove_dir_all(&directory).expect("temporary directory should be removed");
     }
 
