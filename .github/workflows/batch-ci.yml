@@ -52,9 +52,9 @@ jobs:
           echo "Last successful CI baseline: ${baseline_sha} (${baseline_date})"
 
           # Count merged PRs whose merge timestamps are later than the baseline commit.
-          merged_since_baseline=$(gh api --paginate \
+          merged_since_baseline=$(BASELINE_DATE="$baseline_date" gh api --paginate \
             "repos/${GH_REPO}/pulls?state=closed&base=main&per_page=100" \
-            --jq '.[] | select(.merged_at != null and .merged_at > "'"${baseline_date}"'") | .number' \
+            --jq '.[] | select(.merged_at != null and .merged_at > env.BASELINE_DATE) | .number' \
             | wc -l | tr -d ' ')
 
           echo "Merged PRs since the last successful CI snapshot: ${merged_since_baseline}"
