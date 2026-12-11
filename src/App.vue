@@ -186,17 +186,58 @@ const calendarDays = computed(() => {
     };
   });
 });
-const weeklyTrend = computed(() => Array.from({length:7}, (_, index) => {
-  const date = new Date();
-  date.setHours(0,0,0,0);
-  date.setDate(date.getDate() - 6 + index);
-  const nextDate = new Date(date);
-  nextDate.setDate(nextDate.getDate() + 1);
-  const start = Math.floor(date.getTime()/1000);
-  const end = Math.floor(nextDate.getTime()/1000);
-  return {label: new Intl.DateTimeFormat("zh-CN",{weekday:"short"}).format(date), count: tasks.value.filter((task) => task.completed_at !== null && task.completed_at >= start && task.completed_at < end).length};
-}));
-const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.map((item) => item.count)));
+type HistoricalTrendPoint = {
+  label: string;
+  count: number | null;
+  overdueCount: number | null;
+  isPartial: boolean;
+};
+const historicalTrend = ref<HistoricalTrendPoint[]>([]);
+async function loadHistoricalAnalytics() {
+  const now = new Date();
+  const nowSeconds = Math.floor(now.getTime() / 1000);
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  const days = Array.from({length:7}, (_, index) => {
+    const date = new Date(today);
+    date.setDate(date.getDate() - 6 + index);
+    const nextDate = new Date(date);
+    nextDate.setDate(nextDate.getDate() + 1);
+    const start = Math.floor(date.getTime() / 1000);
+    const end = Math.max(start + 1, Math.min(Math.floor(nextDate.getTime() / 1000), nowSeconds));
+    return {
+      start,
+      end,
+      label: new Intl.DateTimeFormat("zh-CN", {weekday:"short"}).format(date)
+    };
+  });
+  try {
+    const result = await invoke<{
+      tracking_started_at: number;
+      points: {start:number;end:number;completed_count:number|null;overdue_count:number|null;is_partial:boolean}[];
+    }>("get_historical_task_analytics", {
+      days: days.map(({start,end}) => ({start,end}))
+    });
+    historicalTrend.value = result.points.map((point, index) => ({
+      label: days[index].label + (point.is_partial ? "（部分）" : ""),
+      count: point.completed_count,
+      overdueCount: point.overdue_count,
+      isPartial: point.is_partial
+    }));
+  } catch (error) {
+    console.warn("Historical analytics are available after the task-history migration", error);
+    historicalTrend.value = [];
+  }
+}
+const weeklyTrend = computed(() => historicalTrend.value.map(point => ({
+  label: point.label,
+  count: point.count ?? 0,
+  displayCount: point.count === null ? "—" : String(point.count),
+  overdueCount: point.overdueCount,
+  tracked: point.count !== null,
+  isPartial: point.isPartial
+})));
+const maxWeeklyCount = computed(() => Math.max(1, ...weeklyTrend.value.filter(item => item.tracked).map(item => item.count)));
 type AnalyticsRange = "day" | "week" | "month" | "custom";
 const analyticsRange = ref<AnalyticsRange>("month");
 function toDateInputValue(date: Date) {
@@ -403,8 +444,10 @@ async function hideCurrent() {
   try { await invoke("hide_current_window"); } catch { window.close(); }
 }
 async function loadTasks() {
-  try { tasks.value = await invoke<TaskItem[]>("list_tasks"); }
-  catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
+  try {
+    tasks.value = await invoke<TaskItem[]>("list_tasks");
+    await loadHistoricalAnalytics();
+  } catch (error) { console.warn("Tasks are loaded from SQLite in the Tauri desktop runtime", error); }
 }
 async function loadReminders() {
   try { reminders.value = await invoke<ReminderItem[]>("list_reminders"); }
@@ -467,7 +510,7 @@ async function permanentlyDeleteTask(id: string) {
   if (!window.confirm("永久删除后无法恢复，关联提醒和任务历史也会一并删除。确定永久删除吗？")) return;
   try {
     await invoke("permanently_delete_task", { id });
-    await loadDeletedTasks();
+    await Promise.all([loadDeletedTasks(), loadHistoricalAnalytics()]);
   } catch (error) { backupStatus.value = "永久删除失败：" + String(error); }
 }
 
