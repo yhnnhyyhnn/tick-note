@@ -3446,7 +3446,7 @@ mod atomic_backup_tests {
     fn successful_backup_replaces_existing_file_with_verified_database() {
         let destination = unique_test_path("atomic-success");
         std::fs::write(&destination, "old backup placeholder").unwrap();
-        let source = Connection::open_in_memory().unwrap();
+        let source = crate::storage::open(Path::new(":memory:")).unwrap();
         source.execute_batch(
             "CREATE TABLE backup_payload (value TEXT NOT NULL);
              INSERT INTO backup_payload (value) VALUES ('new verified backup');",
