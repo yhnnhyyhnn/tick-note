@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Keep all workspace navigation icons and the Settings shortcut available when the management sidebar collapses at narrow viewport widths.
 - Render the dashboard's fixed weekly trend period as a non-interactive label rather than an inert select button.
 - Remove inactive theme and overflow buttons from the management-center toolbar until their actions are implemented.
 - Show the correct Settings label in the management-center breadcrumb instead of falling back to Analytics.
