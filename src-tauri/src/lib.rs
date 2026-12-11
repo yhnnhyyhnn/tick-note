@@ -635,12 +635,7 @@ fn update_task_status(
         params![uuid::Uuid::new_v4().to_string(), id, now, serde_json::json!({"status": status}).to_string()],
     ).map_err(|e| e.to_string())?;
     if status == "completed" || status == "cancelled" {
-        tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
-            .map_err(|e| e.to_string())?;
-        tx.execute(
-            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE status = 'pending' AND snoozed_execution_id IN (SELECT e.id FROM reminder_executions e JOIN reminders r ON r.id = e.reminder_id WHERE r.task_id = ?1)",
-            params![id],
-        ).map_err(|e| e.to_string())?;
+        deactivate_task_reminders(&tx, &id, now, "task_inactive")?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1541,12 +1536,6 @@ fn start_reminder_scheduler(app: AppHandle) {
                         "UPDATE reminder_delivery_state SET attempt_count = ?1, next_attempt_at = ?2, updated_at = ?3 WHERE execution_id = ?4",
                         params![attempt_count, next_attempt_at, now, execution_id],
                     );
-                    if attempt_count >= 3 {
-                        let _ = tx.execute(
-                            "UPDATE reminder_executions SET delivery_status = 'failed' WHERE id = ?1",
-                            params![execution_id],
-                        );
-                    }
                     notices.push(ReminderNotice {
                         reminder_id, execution_id, task_id, title, scheduled_at, attempt_count,
                     });
@@ -3169,7 +3158,7 @@ mod inactive_task_reminder_delivery_tests {
             params![execution_id],
         ).unwrap();
         connection.execute(
-            "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at) VALUES (?1, ?2, ?1, 600, 'pending', 1)",
+            "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at) VALUES (?1, ?2, ?2, 600, 'pending', 1)",
             params![format!("snooze-{task_id}"), execution_id],
         ).unwrap();
     }
