@@ -494,7 +494,7 @@ async function restoreTaskFromTrash(id: string) {
   } catch (error) { backupStatus.value = "恢复失败：" + String(error); }
 }
 async function permanentlyDeleteTask(id: string) {
-  if (!window.confirm("永久删除后无法恢复，关联提醒和任务历史也会一并删除。确定永久删除吗？")) return;
+  if (!window.confirm("永久删除后无法恢复，关联提醒会一并删除，但匿名任务状态历史仍会保留用于统计。确定永久删除吗？")) return;
   try {
     await invoke("permanently_delete_task", { id });
     await Promise.all([loadDeletedTasks(), loadHistoricalAnalytics()]);
