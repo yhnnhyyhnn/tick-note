@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Preserve the last valid note-window geometry when native geometry reads or SQLite persistence fail; reject invalid snapshots and report persistence errors.
+
+### Fixed
 - Keep note pin and compact controls consistent with persisted preferences when a database update fails.
 
 ### Fixed
