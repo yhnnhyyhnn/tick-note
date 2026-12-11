@@ -1691,6 +1691,39 @@ fn show_reminder_popup(app: &AppHandle, notice: &ReminderNotice) {
     .build();
 }
 
+#[cfg(windows)]
+fn replace_backup_file(
+    temporary: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let temporary: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<u16> = destination.as_os_str().encode_wide().chain(Some(0)).collect();
+    let succeeded = unsafe {
+        MoveFileExW(
+            temporary.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if succeeded == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn replace_backup_file(
+    temporary: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), String> {
+    std::fs::rename(temporary, destination).map_err(|error| error.to_string())
+}
+
 fn verify_backup_file(path: &std::path::Path) -> Result<(), String> {
     let backup = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
     let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -1734,29 +1767,9 @@ fn write_backup_atomically(
         return Err(error);
     }
 
-    let had_previous = destination.exists();
-    if had_previous {
-        if let Err(error) = std::fs::rename(destination, &previous) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("Could not stage the previous backup: {error}"));
-        }
-    }
-
-    if let Err(error) = std::fs::rename(&temporary, destination) {
-        if had_previous {
-            if let Err(restore_error) = std::fs::rename(&previous, destination) {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(format!(
-                    "Could not install the new backup ({error}) or restore the previous backup ({restore_error})"
-                ));
-            }
-        }
+    if let Err(error) = replace_backup_file(&temporary, destination) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(format!("Could not install the new backup: {error}"));
-    }
-
-    if had_previous {
-        let _ = std::fs::remove_file(previous);
+        return Err(format!("Could not atomically replace the backup: {error}"));
     }
     Ok(())
 }
@@ -2564,9 +2577,40 @@ mod reminder_retry_tests {
 
 #[cfg(test)]
 mod backup_restore_tests {
-    use super::restore_database_connection;
+    use super::{replace_backup_file, restore_database_connection};
     use crate::storage;
     use std::path::Path;
+
+    #[test]
+    fn backup_replacement_atomically_replaces_existing_file() {
+        let directory = std::env::temp_dir().join(format!("tick-note-backup-replace-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let destination = directory.join("backup.sqlite");
+        let temporary = directory.join(".backup.sqlite.tmp");
+        std::fs::write(&destination, b"previous valid backup").expect("old backup should be written");
+        std::fs::write(&temporary, b"new verified backup").expect("new backup should be written");
+
+        replace_backup_file(&temporary, &destination).expect("replacement should succeed");
+
+        assert_eq!(std::fs::read(&destination).expect("destination should exist"), b"new verified backup");
+        assert!(!temporary.exists(), "temporary file should have been moved");
+        std::fs::remove_dir_all(&directory).expect("temporary directory should be removed");
+    }
+
+    #[test]
+    fn backup_replacement_creates_missing_destination() {
+        let directory = std::env::temp_dir().join(format!("tick-note-backup-create-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).expect("temporary directory should be created");
+        let destination = directory.join("backup.sqlite");
+        let temporary = directory.join(".backup.sqlite.tmp");
+        std::fs::write(&temporary, b"new verified backup").expect("new backup should be written");
+
+        replace_backup_file(&temporary, &destination).expect("replacement should succeed");
+
+        assert_eq!(std::fs::read(&destination).expect("destination should exist"), b"new verified backup");
+        assert!(!temporary.exists(), "temporary file should have been moved");
+        std::fs::remove_dir_all(&directory).expect("temporary directory should be removed");
+    }
 
     #[test]
     fn backup_restore_replaces_destination_data() {
