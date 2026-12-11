@@ -477,7 +477,7 @@ async function createCategory() {
 }
 async function deleteCategory(id: string) {
   if (!window.confirm("删除分类不会删除任务，相关任务将变为未分类。确定删除吗？")) return;
-  try { await invoke("delete_category", { id }); await loadCategories(); await loadTasks(); }
+  try { await invoke("delete_category", { id }); await Promise.all([loadCategories(), loadTasks(), loadNotes()]); }
   catch (error) { backupStatus.value = "分类删除失败：" + String(error); }
 }
 async function loadTags() {
@@ -511,15 +511,15 @@ async function saveTagRename() {
     await invoke("rename_tag", { id: editingTagId.value, name });
     editingTagId.value = "";
     editingTagName.value = "";
-    await loadTags();
+    await Promise.all([loadTags(), loadNotes()]);
   } catch (error) { backupStatus.value = "标签重命名失败：" + String(error); }
 }
 async function deleteTag(id: string) {
-  if (!window.confirm("删除标签只会解除任务与该标签的关联，不会删除任务。确定继续吗？")) return;
+  if (!window.confirm("删除标签只会解除任务和便签与该标签的关联，不会删除任务或便签。确定继续吗？")) return;
   try {
     await invoke("delete_tag", { id });
     editTaskTagIds.value = editTaskTagIds.value.filter(tagId => tagId !== id);
-    await Promise.all([loadTags(), loadTaskTagLinks()]);
+    await Promise.all([loadTags(), loadTaskTagLinks(), loadNotes()]);
   } catch (error) { backupStatus.value = "标签删除失败：" + String(error); }
 }
 async function loadDashboardStats() {
