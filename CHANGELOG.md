@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Preserve manually paused reminder schedules when restoring deleted tasks; expire overdue schedules and cancel pending deliveries on deletion.
+
+### Fixed
 - Recover hidden note-window positions against connected monitor work areas before tray bulk-show, matching the single-note reopen path.
 
 ### Fixed
