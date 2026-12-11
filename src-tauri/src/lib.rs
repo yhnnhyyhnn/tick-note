@@ -17,6 +17,9 @@ struct NoteRecord {
     font_size: i64,
     created_at: i64,
     updated_at: i64,
+    category_id: Option<String>,
+    category_name: Option<String>,
+    category_color: Option<String>,
 }
 
 fn now_unix() -> i64 {
@@ -139,7 +142,7 @@ fn save_note(
 fn list_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at FROM notes WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY updated_at DESC"
+        "SELECT n.id, n.title, n.content, n.note_type, n.color_theme, n.opacity, n.font_size, n.created_at, n.updated_at, n.category_id, c.name, c.color FROM notes n LEFT JOIN categories c ON c.id = n.category_id WHERE n.deleted_at IS NULL AND n.archived_at IS NULL ORDER BY n.updated_at DESC"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| {
         Ok(NoteRecord {
@@ -152,6 +155,9 @@ fn list_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String
             font_size: row.get(6)?,
             created_at: row.get(7)?,
             updated_at: row.get(8)?,
+            category_id: row.get(9)?,
+            category_name: row.get(10)?,
+            category_color: row.get(11)?,
         })
     }).map_err(|e| e.to_string())?;
 
@@ -194,12 +200,13 @@ fn soft_delete_note(
 fn list_deleted_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     let mut statement = connection.prepare(
-        "SELECT id, title, content, note_type, color_theme, opacity, font_size, created_at, updated_at FROM notes WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+        "SELECT n.id, n.title, n.content, n.note_type, n.color_theme, n.opacity, n.font_size, n.created_at, n.updated_at, n.category_id, c.name, c.color FROM notes n LEFT JOIN categories c ON c.id = n.category_id WHERE n.deleted_at IS NOT NULL ORDER BY n.deleted_at DESC"
     ).map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(NoteRecord {
         id: row.get(0)?, title: row.get(1)?, content: row.get(2)?,
         note_type: row.get(3)?, color_theme: row.get(4)?, opacity: row.get(5)?,
         font_size: row.get(6)?, created_at: row.get(7)?, updated_at: row.get(8)?,
+        category_id: row.get(9)?, category_name: row.get(10)?, category_color: row.get(11)?,
     })).map_err(|e| e.to_string())?;
     let mut notes = Vec::new();
     for row in rows { notes.push(row.map_err(|e| e.to_string())?); }
@@ -583,6 +590,69 @@ struct TagRecord {
     id: String,
     name: String,
     color: String,
+}
+
+#[derive(Serialize)]
+struct NoteTagLinkRecord {
+    note_id: String,
+    id: String,
+    name: String,
+    color: String,
+}
+
+#[tauri::command]
+fn list_note_tag_links(db: State<'_, storage::DbState>) -> Result<Vec<NoteTagLinkRecord>, String> {
+    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT nt.note_id, t.id, t.name, t.color FROM note_tags nt JOIN tags t ON t.id = nt.tag_id JOIN notes n ON n.id = nt.note_id WHERE n.deleted_at IS NULL AND n.archived_at IS NULL ORDER BY t.name COLLATE NOCASE"
+    ).map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok(NoteTagLinkRecord {
+        note_id: row.get(0)?, id: row.get(1)?, name: row.get(2)?, color: row.get(3)?,
+    })).map_err(|e| e.to_string())?;
+    let mut links = Vec::new();
+    for row in rows { links.push(row.map_err(|e| e.to_string())?); }
+    Ok(links)
+}
+
+#[tauri::command]
+fn update_note_organization(
+    db: State<'_, storage::DbState>,
+    note_id: String,
+    category_id: Option<String>,
+    tag_ids: Vec<String>,
+) -> Result<(), String> {
+    if tag_ids.len() > 20 { return Err("A note can have at most 20 tags".to_string()); }
+    let unique: std::collections::HashSet<&String> = tag_ids.iter().collect();
+    if unique.len() != tag_ids.len() { return Err("Duplicate note tags are not allowed".to_string()); }
+
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    if let Some(category) = category_id.as_ref() {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM categories WHERE id = ?1)", params![category], |row| row.get(0)
+        ).map_err(|e| e.to_string())?;
+        if !exists { return Err("Category not found".to_string()); }
+    }
+    for tag_id in &tag_ids {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?1)", params![tag_id], |row| row.get(0)
+        ).map_err(|e| e.to_string())?;
+        if !exists { return Err("One or more tags were not found".to_string()); }
+    }
+
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let changed = tx.execute(
+        "UPDATE notes SET category_id = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![category_id, now_unix(), note_id],
+    ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Note not found".to_string()); }
+    tx.execute("DELETE FROM note_tags WHERE note_id = ?1", params![note_id])
+        .map_err(|e| e.to_string())?;
+    for tag_id in tag_ids {
+        tx.execute("INSERT INTO note_tags (note_id, tag_id) VALUES (?1, ?2)", params![note_id, tag_id])
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1492,6 +1562,8 @@ pub fn run() {
             save_note,
             update_note_appearance,
             list_notes,
+            list_note_tag_links,
+            update_note_organization,
             soft_delete_note,
             list_deleted_notes,
             restore_note,
