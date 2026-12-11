@@ -2447,11 +2447,35 @@ pub fn run() {
                     return;
                 };
                 let state = notification_app.state::<storage::DbState>();
-                let task_is_available = state.0.lock().ok().and_then(|connection| {
-                    task_can_receive_reminder_navigation(&connection, &task_id).ok()
-                }).unwrap_or(false);
+                let task_is_available = match state.0.lock() {
+                    Ok(connection) => match task_can_receive_reminder_navigation(&connection, &task_id) {
+                        Ok(available) => available,
+                        Err(error) => {
+                            log_app_diagnostic(
+                                &notification_app,
+                                "notification-navigation",
+                                &format!("Could not check task {task_id} before notification navigation: {error}"),
+                            );
+                            false
+                        }
+                    },
+                    Err(error) => {
+                        log_app_diagnostic(
+                            &notification_app,
+                            "notification-navigation",
+                            &format!("Could not lock database before opening task {task_id}: {error}"),
+                        );
+                        false
+                    }
+                };
                 if task_is_available {
-                    let _ = open_task_from_reminder(notification_app.clone(), task_id);
+                    if let Err(error) = open_task_from_reminder(notification_app.clone(), task_id.clone()) {
+                        log_app_diagnostic(
+                            &notification_app,
+                            "notification-navigation",
+                            &format!("Could not open task {task_id} from notification: {error}"),
+                        );
+                    }
                 }
             })?;
 
@@ -2467,9 +2491,13 @@ pub fn run() {
                         if event.state() == ShortcutState::Pressed {
                             if shortcut == &new_note_shortcut {
                                 let state = app.state::<storage::DbState>();
-                                let _ = create_note_window(app.clone(), state, None);
+                                if let Err(error) = create_note_window(app.clone(), state, None) {
+                                    log_app_diagnostic(app, "global-shortcut", &format!("Ctrl+Alt+Shift+N could not create a note: {error}"));
+                                }
                             } else if shortcut == &manager_shortcut {
-                                let _ = show_management_center(app.clone());
+                                if let Err(error) = show_management_center(app.clone()) {
+                                    log_app_diagnostic(app, "global-shortcut", &format!("Ctrl+Alt+N could not open the management center: {error}"));
+                                }
                             }
                         }
                     })
@@ -2492,14 +2520,28 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "open" => { let _ = show_management_center(app.clone()); }
-                    "tasks" => { let _ = show_tasks_center(app.clone()); }
+                    "open" => {
+                        if let Err(error) = show_management_center(app.clone()) {
+                            log_app_diagnostic(app, "tray-menu", &format!("Could not open management center: {error}"));
+                        }
+                    }
+                    "tasks" => {
+                        if let Err(error) = show_tasks_center(app.clone()) {
+                            log_app_diagnostic(app, "tray-menu", &format!("Could not open task center: {error}"));
+                        }
+                    }
                     "new-note" => {
                         let state = app.state::<storage::DbState>();
-                        let _ = create_note_window(app.clone(), state, None);
+                        if let Err(error) = create_note_window(app.clone(), state, None) {
+                            log_app_diagnostic(app, "tray-menu", &format!("Could not create a note from tray menu: {error}"));
+                        }
                     }
                     "toggle-notes" => toggle_all_note_windows(app),
-                    "settings" => { let _ = show_settings_center(app.clone()); }
+                    "settings" => {
+                        if let Err(error) = show_settings_center(app.clone()) {
+                            log_app_diagnostic(app, "tray-menu", &format!("Could not open settings: {error}"));
+                        }
+                    }
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -2509,7 +2551,9 @@ pub fn run() {
                         button_state: MouseButtonState::Up,
                         ..
                     } = event {
-                        let _ = show_management_center(tray.app_handle().clone());
+                        if let Err(error) = show_management_center(tray.app_handle().clone()) {
+                            log_app_diagnostic(tray.app_handle(), "tray-click", &format!("Could not open management center from tray click: {error}"));
+                        }
                     }
                 })
                 .build(app)?;
@@ -2519,7 +2563,9 @@ pub fn run() {
             }
             if std::env::args().any(|arg| arg == "--background") {
                 if let Some(manager) = app.get_webview_window("manager") {
-                    let _ = manager.hide();
+                    if let Err(error) = manager.hide() {
+                        log_app_diagnostic(app.handle(), "startup", &format!("Could not hide management center for background launch: {error}"));
+                    }
                 }
             }
             start_reminder_scheduler(app.handle().clone());
