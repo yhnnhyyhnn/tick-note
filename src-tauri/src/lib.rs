@@ -2112,6 +2112,20 @@ fn show_settings_center(app: AppHandle) -> Result<(), String> {
     app.emit("navigate-settings", ()).map_err(|e| e.to_string())
 }
 
+fn persist_note_window_visible(
+    connection: &rusqlite::Connection,
+    note_id: &str,
+) -> Result<(), String> {
+    let changed = connection.execute(
+        "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
+        params![now_unix(), note_id],
+    ).map_err(|error| format!("Failed to persist note-window visibility: {error}"))?;
+    if changed != 1 {
+        return Err(format!("Cannot show note window: state for {note_id} was not found"));
+    }
+    Ok(())
+}
+
 fn toggle_all_note_windows(app: &AppHandle) {
     let windows: Vec<_> = app.webview_windows().into_values()
         .filter(|window| window.label().starts_with("note-"))
@@ -2122,26 +2136,42 @@ fn toggle_all_note_windows(app: &AppHandle) {
         // Let each Vue surface flush its debounced edit before the native window hides.
         // The individual hide command updates the persisted hidden flag only after save succeeds.
         for window in windows {
-            let _ = window.emit("request-hide-note-window", ());
+            if let Err(error) = window.emit("request-hide-note-window", ()) {
+                eprintln!("Tick Note: failed to request note hide: {error}");
+            }
         }
         return;
     }
 
     for window in windows {
         // A hidden webview may have been edited through the management center.
-        let _ = window.emit("refresh-note-window", ());
+        if let Err(error) = window.emit("refresh-note-window", ()) {
+            eprintln!("Tick Note: failed to refresh hidden note: {error}");
+        }
         // The display layout may have changed while the app was running. Apply the
         // same monitor-aware recovery used by the single-note reopen path.
         recover_existing_note_window_position(&window, app);
-        let _ = window.show();
-        if let Some(note_id) = window.label().strip_prefix("note-") {
+        if let Err(error) = window.show() {
+            eprintln!("Tick Note: failed to show {}: {error}", window.label());
+            continue;
+        }
+
+        let Some(note_id) = window.label().strip_prefix("note-") else { continue; };
+        let persist_result = {
             let state = app.state::<storage::DbState>();
-            if let Ok(connection) = state.0.lock() {
-                let _ = connection.execute(
-                    "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
-                    params![now_unix(), note_id],
-                );
-            };
+            match state.0.lock() {
+                Ok(connection) => persist_note_window_visible(&connection, note_id),
+                Err(error) => Err(format!("Failed to lock database for note visibility: {error}")),
+            }
+        };
+        if let Err(persist_error) = persist_result {
+            // Keep native visibility aligned with the still-hidden database state.
+            match window.hide() {
+                Ok(()) => eprintln!("Tick Note: {persist_error}; note window was returned to hidden state"),
+                Err(hide_error) => eprintln!(
+                    "Tick Note: {persist_error}; additionally failed to roll back native visibility: {hide_error}"
+                ),
+            }
         }
     }
 }
@@ -3787,6 +3817,33 @@ mod restore_path_safety_tests {
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
         ).unwrap();
         assert_eq!(saved, (-120.0, 80.0, 640.0, 480.0, Some("DISPLAY2".to_string()), 1.5));
+    }
+
+    #[test]
+    fn tray_bulk_show_visibility_persistence_updates_existing_window_only() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE note_windows (note_id TEXT PRIMARY KEY, is_hidden INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+             INSERT INTO note_windows VALUES ('note-1', 1, 1);"
+        ).unwrap();
+
+        super::persist_note_window_visible(&connection, "note-1").unwrap();
+
+        let hidden: bool = connection.query_row(
+            "SELECT is_hidden FROM note_windows WHERE note_id = 'note-1'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(!hidden);
+        assert!(super::persist_note_window_visible(&connection, "missing").is_err());
+    }
+
+    #[test]
+    fn tray_bulk_show_visibility_persistence_reports_sql_errors() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+
+        let error = super::persist_note_window_visible(&connection, "note-1").unwrap_err();
+
+        assert!(error.contains("Failed to persist note-window visibility"));
     }
 
 }
