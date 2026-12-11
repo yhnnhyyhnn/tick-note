@@ -4164,3 +4164,27 @@ mod reminder_scheduler_transaction_tests {
         assert_eq!(reminder_state, (false, None));
     }
 }
+
+
+#[cfg(test)]
+mod note_window_recovery_error_tests {
+    use super::format_note_window_recovery_failures;
+
+    #[test]
+    fn recovery_failure_summary_includes_every_note_and_cause() {
+        let failures = vec![
+            ("note-a".to_string(), "window destroy failed".to_string()),
+            ("note-b".to_string(), "webview creation failed".to_string()),
+        ];
+
+        let summary = format_note_window_recovery_failures(&failures);
+
+        assert!(summary.contains("note-a: window destroy failed"));
+        assert!(summary.contains("note-b: webview creation failed"));
+    }
+
+    #[test]
+    fn recovery_failure_summary_is_empty_for_no_failures() {
+        assert_eq!(format_note_window_recovery_failures(&[]), "");
+    }
+}
