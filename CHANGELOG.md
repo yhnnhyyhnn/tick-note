@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Record single-instance management-window activation and close-to-tray hide failures in the shared app diagnostics log.
 - Report Windows autostart registry deletion failures instead of falsely confirming that sign-in startup was disabled.
 - Record native note-window position restoration and save-before-hide event delivery failures in the shared app diagnostics log.
 - Record reminder popup show/focus/build and management UI event delivery failures without changing OS notification delivery or retry semantics.
