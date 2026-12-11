@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -31,6 +31,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 5 {
         connection.execute_batch(include_str!("../migrations/0005_task_state_history.sql"))?;
+        version = 5;
+    }
+    if version < 6 {
+        connection.execute_batch(include_str!("../migrations/0006_note_window_monitor_scale.sql"))?;
     }
     Ok(())
 }
@@ -79,6 +83,11 @@ mod tests {
         assert_eq!(title, "Keep this task");
         assert_eq!(table_count, 1);
         assert_eq!(snooze_table_count, 1);
+        let scale_factor_column_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('note_windows') WHERE name = 'scale_factor'",
+            [], |row| row.get(0),
+        ).expect("note window scale column should be queryable");
+        assert_eq!(scale_factor_column_count, 1);
         let note_tags_table_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'note_tags'",
             [], |row| row.get(0),
