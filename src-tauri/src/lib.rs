@@ -3558,8 +3558,17 @@ mod restore_path_safety_tests {
         let live = unique_path("hardlink-target");
         let alias = unique_path("hardlink-alias");
         std::fs::write(&live, b"live database").unwrap();
-        std::fs::hard_link(&live, &alias)
-            .expect("the test filesystem must support hard links");
+        if let Err(error) = std::fs::hard_link(&live, &alias) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) {
+                eprintln!("skipping hard-link restore guard test: hard links unavailable: {error}");
+                std::fs::remove_file(live).unwrap();
+                return;
+            }
+            panic!("failed to create hard link for regression test: {error}");
+        }
 
         let result = ensure_restore_source_is_not_live_database(&alias, &live);
 
