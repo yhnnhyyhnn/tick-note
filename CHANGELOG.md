@@ -3,6 +3,9 @@
 ## [Unreleased]
 
 ### Fixed
+- Abort backup restoration when a native note-window visibility check fails, rather than treating an unknown visibility state as hidden.
+
+### Fixed
 - Prepare new note records and their initial hidden floating-window state in one SQLite transaction, avoiding incomplete notes when window-state persistence fails.
 
 ### Fixed
