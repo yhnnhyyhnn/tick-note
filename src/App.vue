@@ -69,6 +69,7 @@ let unlistenNavigateTask: (() => void) | undefined;
 let unlistenNavigateSettings: (() => void) | undefined;
 let unlistenReminderStatus: (() => void) | undefined;
 let unlistenNoteRefresh: (() => void) | undefined;
+let unlistenNoteHide: (() => void) | undefined;
 const selectedTaskId = ref("");
 const editingTaskId = ref("");
 const editTaskTitle = ref("");
@@ -748,6 +749,9 @@ onMounted(async () => {
       unlistenNoteRefresh = await listen("refresh-note-window", () => {
         void refreshNoteWindowFromDatabase();
       });
+      unlistenNoteHide = await listen("request-hide-note-window", () => {
+        void hideCurrent();
+      });
     } catch (error) {
       console.warn("Note refresh events are available in the Tauri desktop runtime", error);
     }
@@ -769,6 +773,7 @@ onBeforeUnmount(() => {
   unlistenNavigateSettings?.();
   unlistenReminderStatus?.();
   unlistenNoteRefresh?.();
+  unlistenNoteHide?.();
 });
 </script>
 
