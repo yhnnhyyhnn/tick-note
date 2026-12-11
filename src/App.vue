@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getAnalyticsBounds, getAnalyticsMetrics } from "./analytics";
+import { getAnalyticsBounds, getAnalyticsMetrics, getHistoricalAnalyticsDays } from "./analytics";
 import { sortTasks, type TaskSortDirection, type TaskSortField } from "./taskSorting";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
@@ -195,23 +195,7 @@ type HistoricalTrendPoint = {
 const historicalTrend = ref<HistoricalTrendPoint[]>([]);
 const historyTrackingStartedAt = ref(0);
 async function loadHistoricalAnalytics() {
-  const now = new Date();
-  const nowSeconds = Math.floor(now.getTime() / 1000);
-  const today = new Date(now);
-  today.setHours(0, 0, 0, 0);
-  const days = Array.from({length:7}, (_, index) => {
-    const date = new Date(today);
-    date.setDate(date.getDate() - 6 + index);
-    const nextDate = new Date(date);
-    nextDate.setDate(nextDate.getDate() + 1);
-    const start = Math.floor(date.getTime() / 1000);
-    const end = Math.max(start + 1, Math.min(Math.floor(nextDate.getTime() / 1000), nowSeconds));
-    return {
-      start,
-      end,
-      label: new Intl.DateTimeFormat("zh-CN", {weekday:"short"}).format(date)
-    };
-  });
+  const days = getHistoricalAnalyticsDays(new Date(), 7);
   try {
     const result = await invoke<{
       tracking_started_at: number;
