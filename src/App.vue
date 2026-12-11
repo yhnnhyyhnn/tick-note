@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getAnalyticsBounds, getAnalyticsMetrics, getHistoricalAnalyticsDays } from "./analytics";
 import { sortTasks, type TaskSortDirection, type TaskSortField } from "./taskSorting";
+import { getBackupRestoreStatus, type BackupRestoreResult } from "./backupRestoreStatus";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 const params = new URLSearchParams(window.location.search);
@@ -596,16 +597,16 @@ async function importBackup() {
     const sourcePath = await openDialog({multiple:false,directory:false,filters:[{name:"Tick Note Backup",extensions:["sqlite","db"]}]});
     if (typeof sourcePath !== "string") return;
     if (!window.confirm("恢复备份会覆盖当前本地数据。建议先创建一份当前数据备份。确定继续吗？")) return;
-    await invoke("restore_database", { sourcePath });
-    // Restore replaces the complete local database, so refresh every cached
-    // collection that may have changed (not only notes and tasks).
+    const result = await invoke<BackupRestoreResult>("restore_database", { sourcePath });
+    // The database restore has committed even when native note-window recovery
+    // reports warnings. Refresh all management-center caches in either case.
     await Promise.all([
       loadNotes(), loadTasks(), loadCategories(), loadTags(),
       loadTaskTagLinks(), loadReminders(), loadDashboardStats()
     ]);
     selectedTaskId.value = "";
     cancelTaskEdit();
-    backupStatus.value = "备份恢复成功，便签、任务、分类、标签和提醒数据已刷新。";
+    backupStatus.value = getBackupRestoreStatus(result.warnings ?? []);
   } catch (error) { backupStatus.value = "恢复失败：" + String(error); }
 }
 async function createTask() {

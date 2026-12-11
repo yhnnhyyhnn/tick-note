@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Refresh management-center data after a successful backup restore even when some floating-note windows report recovery warnings; distinguish partial success from restore failure.
 - Persist native note-window recovery, geometry, tray, and reminder-scheduler diagnostics in one rotating app-data log for Windows GUI sessions without a console.
 - Keep persisted note visibility hidden until the native window is successfully shown; roll back native visibility when persistence fails.
 - Report partial floating-note window cleanup/recreation failures after backup data has been restored, while continuing to recover other notes.
