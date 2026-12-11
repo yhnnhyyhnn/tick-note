@@ -3585,7 +3585,17 @@ mod restore_path_safety_tests {
         let live = unique_path("symlink-target");
         let alias = unique_path("symlink-alias");
         std::fs::write(&live, b"live database").unwrap();
-        symlink(&live, &alias).unwrap();
+        if let Err(error) = symlink(&live, &alias) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) {
+                eprintln!("skipping symlink restore guard test: symlinks unavailable: {error}");
+                std::fs::remove_file(live).unwrap();
+                return;
+            }
+            panic!("failed to create symlink for regression test: {error}");
+        }
 
         let result = ensure_restore_source_is_not_live_database(&alias, &live);
 
@@ -3602,9 +3612,16 @@ mod restore_path_safety_tests {
         let live = unique_path("symlink-target");
         let alias = unique_path("symlink-alias");
         std::fs::write(&live, b"live database").unwrap();
-        if symlink_file(&live, &alias).is_err() {
-            std::fs::remove_file(live).unwrap();
-            return;
+        if let Err(error) = symlink_file(&live, &alias) {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) {
+                eprintln!("skipping symlink restore guard test: symlinks unavailable: {error}");
+                std::fs::remove_file(live).unwrap();
+                return;
+            }
+            panic!("failed to create symlink for regression test: {error}");
         }
 
         let result = ensure_restore_source_is_not_live_database(&alias, &live);
