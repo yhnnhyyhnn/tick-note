@@ -41,6 +41,8 @@ type TaskItem = {id:string;title:string;description:string;status:string;priorit
 const tasks = ref<TaskItem[]>([]);
 const deletedTasks = ref<TaskItem[]>([]);
 type NoteListItem = {id:string;title:string;content:string;updated_at:number};
+type ManagedNote = NoteListItem & {category_id:string|null;category_name:string|null;category_color:string|null;tag_ids:string[]};
+type NoteTagLink = {note_id:string;id:string;name:string;color:string};
 const deletedNotes = ref<NoteListItem[]>([]);
 const trashTab = ref<"tasks" | "notes">("tasks");
 const newTaskTitle = ref("");
@@ -228,13 +230,17 @@ const boardColumns = computed(() => [
   {id:"completed",title:"已完成",items:filteredTasks.value.filter((task)=>task.status==="completed")},
   {id:"cancelled",title:"已取消",items:filteredTasks.value.filter((task)=>task.status==="cancelled")}
 ]);
-const notes = ref<Array<{id:string;title:string;content:string;updated_at:number}>>([]);
+const notes = ref<ManagedNote[]>([]);
+const noteTagLinks = ref<NoteTagLink[]>([]);
+const editingNoteOrganizationId = ref("");
+const editNoteCategoryId = ref("");
+const editNoteTagIds = ref<string[]>([]);
 const globalSearchOpen = ref(false);
 const globalSearchQuery = ref("");
 const globalSearchResults = computed(() => {
   const query = globalSearchQuery.value.trim().toLocaleLowerCase();
   if (!query) return { notes: [], tasks: [] };
-  const matchingNotes = notes.value.filter(note => (note.title + " " + note.content).toLocaleLowerCase().includes(query)).slice(0, 8);
+  const matchingNotes = notes.value.filter(note => { const metadata = [note.category_name ?? "", ...note.tag_ids.map(id => tags.value.find(tag => tag.id === id)?.name ?? "")].join(" "); return (note.title + " " + note.content + " " + metadata).toLocaleLowerCase().includes(query); }).slice(0, 8);
   const matchingTasks = tasks.value.filter(task => {
     const tagText = taskTagLinks.value.filter(link => link.task_id === task.id).map(link => link.name).join(" ");
     const categoryText = categories.value.find(category => category.id === task.category_id)?.name ?? "";
@@ -261,12 +267,47 @@ function handleGlobalSearchKeydown(event: KeyboardEvent) {
   } else if (event.key === "Escape" && globalSearchOpen.value) closeGlobalSearch();
 }
 const noteSearch = ref("");
-const filteredNotes = computed(() => notes.value.filter((note) => (note.title + " " + note.content).toLowerCase().includes(noteSearch.value.toLowerCase())));
+const filteredNotes = computed(() => notes.value.filter((note) => { const metadata = [note.category_name ?? "", ...note.tag_ids.map(id => tags.value.find(tag => tag.id === id)?.name ?? "")].join(" "); return (note.title + " " + note.content + " " + metadata).toLowerCase().includes(noteSearch.value.toLowerCase()); }));
 let saveTimer: number | undefined;
 
 async function loadNotes() {
-  try { notes.value = await invoke("list_notes"); }
-  catch (error) { console.warn("Notes are loaded from SQLite in the Tauri desktop runtime", error); }
+  try {
+    const [items, links] = await Promise.all([
+      invoke<Array<Omit<ManagedNote, "tag_ids">>>("list_notes"),
+      invoke<NoteTagLink[]>("list_note_tag_links"),
+    ]);
+    noteTagLinks.value = links;
+    notes.value = items.map(note => ({
+      ...note,
+      tag_ids: links.filter(link => link.note_id === note.id).map(link => link.id),
+    }));
+  } catch (error) { console.warn("Notes are loaded from SQLite in the Tauri desktop runtime", error); }
+}
+function tagsForNote(noteId: string) {
+  return noteTagLinks.value.filter(link => link.note_id === noteId);
+}
+function beginEditNoteOrganization(note: ManagedNote) {
+  editingNoteOrganizationId.value = note.id;
+  editNoteCategoryId.value = note.category_id ?? "";
+  editNoteTagIds.value = [...note.tag_ids];
+}
+function cancelEditNoteOrganization() {
+  editingNoteOrganizationId.value = "";
+  editNoteCategoryId.value = "";
+  editNoteTagIds.value = [];
+}
+async function saveNoteOrganization(note: ManagedNote) {
+  try {
+    await invoke("update_note_organization", {
+      noteId: note.id,
+      categoryId: editNoteCategoryId.value || null,
+      tagIds: editNoteTagIds.value,
+    });
+    await loadNotes();
+    cancelEditNoteOrganization();
+  } catch (error) {
+    backupStatus.value = "便签分类/标签保存失败：" + String(error);
+  }
 }
 async function loadDeletedNotes() {
   try { deletedNotes.value = await invoke<NoteListItem[]>("list_deleted_notes"); }
@@ -742,7 +783,41 @@ onBeforeUnmount(() => {
         <template v-else-if="activeNav==='notes'">
           <div class="page-heading"><div><div class="date-label">YOUR PERSONAL NOTES</div><h1>我的便签</h1><p>所有桌面便签都在这里集中管理。</p></div><button class="primary-button" @click="createNote">＋ 新建便签</button></div>
           <div class="notes-toolbar"><input v-model="noteSearch" class="notes-search" placeholder="搜索便签标题或内容…" /><span>{{ filteredNotes.length }} 张便签</span></div>
-          <div v-if="filteredNotes.length" class="managed-note-grid"><div v-for="note in filteredNotes" :key="note.id" class="managed-note-wrap"><button class="managed-note" @click="openNoteWindow(note.id)"><strong>{{ note.title || "未命名便签" }}</strong><p>{{ note.content || "暂无内容" }}</p><small>更新于 {{ new Date(note.updated_at * 1000).toLocaleString() }}</small></button><button class="note-trash-action" @click.stop="moveNoteToTrash(note.id)">移入回收站</button></div></div>
+          <div v-if="filteredNotes.length" class="managed-note-grid">
+            <div v-for="note in filteredNotes" :key="note.id" class="managed-note-wrap">
+              <button class="managed-note" @click="openNoteWindow(note.id)">
+                <strong>{{ note.title || "未命名便签" }}</strong>
+                <p>{{ note.content || "暂无内容" }}</p>
+                <small>更新于 {{ new Date(note.updated_at * 1000).toLocaleString() }}</small>
+              </button>
+              <div class="note-organization-summary">
+                <span v-if="note.category_name" class="setting-fixed">{{ note.category_name }}</span>
+                <span v-for="tag in tagsForNote(note.id)" :key="tag.id" class="setting-fixed">#{{ tag.name }}</span>
+                <span v-if="!note.category_name && !tagsForNote(note.id).length" class="settings-description">未分类 · 无标签</span>
+              </div>
+              <div v-if="editingNoteOrganizationId === note.id" class="note-organization-editor">
+                <label>分类
+                  <select v-model="editNoteCategoryId">
+                    <option value="">未分类</option>
+                    <option v-for="category in categories" :key="category.id" :value="category.id">{{ category.name }}</option>
+                  </select>
+                </label>
+                <label>标签（可多选）
+                  <select v-model="editNoteTagIds" multiple size="3">
+                    <option v-for="tag in tags" :key="tag.id" :value="tag.id">{{ tag.name }}</option>
+                  </select>
+                </label>
+                <div class="note-organization-actions">
+                  <button class="primary-button" @click="saveNoteOrganization(note)">保存</button>
+                  <button class="secondary-button" @click="cancelEditNoteOrganization">取消</button>
+                </div>
+              </div>
+              <div v-else class="note-organization-actions">
+                <button class="secondary-button" @click="beginEditNoteOrganization(note)">编辑分类/标签</button>
+                <button class="note-trash-action" @click="moveNoteToTrash(note.id)">移入回收站</button>
+              </div>
+            </div>
+          </div>
           <article v-else class="panel placeholder-panel"><div class="placeholder-icon">▤</div><h2>{{ noteSearch ? "没有找到匹配的便签" : "还没有便签" }}</h2><p>{{ noteSearch ? "尝试更换搜索关键词。" : "创建第一张桌面便签，随时记录灵感和任务。" }}</p><button class="primary-button" @click="createNote">创建第一张便签</button></article>
           <p v-if="backupStatus" class="backup-status">{{backupStatus}}</p>
         </template>
@@ -861,7 +936,7 @@ onBeforeUnmount(() => {
           <div class="settings-layout">
             <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
             <article class="panel settings-card"><h2>分类管理</h2><form class="category-create-form" @submit.prevent="createCategory"><input v-model="newCategoryName" maxlength="60" placeholder="输入新分类名称…"/><button class="secondary-button" type="submit">添加分类</button></form><div v-for="category in categories" :key="category.id" class="category-manage-row"><span><i class="dot" :style="{background:category.color}"></i>{{category.name}}</span><button @click="deleteCategory(category.id)">删除</button></div></article>
-            <article class="panel settings-card"><h2>标签管理</h2><form class="category-create-form" @submit.prevent="createTag"><input v-model="newTagName" maxlength="40" placeholder="输入新标签名称…"/><button class="secondary-button" type="submit">添加标签</button></form><div v-for="tag in tags" :key="tag.id" class="category-manage-row"><span><i class="dot" :style="{background:tag.color}"></i><template v-if="editingTagId===tag.id"><input v-model="editingTagName" class="tag-rename-input" maxlength="40" @keyup.enter="saveTagRename"/></template><template v-else>{{tag.name}}</template></span><div v-if="editingTagId===tag.id" class="tag-manage-actions"><button @click="saveTagRename">保存</button><button @click="editingTagId=''">取消</button></div><div v-else class="tag-manage-actions"><button @click="beginRenameTag(tag)">重命名</button><button @click="deleteTag(tag.id)">删除</button></div></div><p v-if="!tags.length" class="settings-description">还没有标签。创建标签后，可在任务编辑面板中关联多个标签。</p></article>
+            <article class="panel settings-card"><h2>标签管理</h2><form class="category-create-form" @submit.prevent="createTag"><input v-model="newTagName" maxlength="40" placeholder="输入新标签名称…"/><button class="secondary-button" type="submit">添加标签</button></form><div v-for="tag in tags" :key="tag.id" class="category-manage-row"><span><i class="dot" :style="{background:tag.color}"></i><template v-if="editingTagId===tag.id"><input v-model="editingTagName" class="tag-rename-input" maxlength="40" @keyup.enter="saveTagRename"/></template><template v-else>{{tag.name}}</template></span><div v-if="editingTagId===tag.id" class="tag-manage-actions"><button @click="saveTagRename">保存</button><button @click="editingTagId=''">取消</button></div><div v-else class="tag-manage-actions"><button @click="beginRenameTag(tag)">重命名</button><button @click="deleteTag(tag.id)">删除</button></div></div><p v-if="!tags.length" class="settings-description">还没有标签。创建标签后，可在任务或便签管理中关联多个标签。</p></article>
             <article class="panel settings-card"><h2>数据备份与恢复</h2><p class="settings-description">数据仅保存在本机。建议定期导出备份，并将备份文件保存到安全位置。</p><div class="backup-actions"><button class="primary-button" @click="exportBackup">导出数据库备份</button><button class="secondary-button" @click="importBackup">从备份恢复</button></div><div v-if="backupStatus" class="backup-status">{{backupStatus}}</div></article>
             <article class="panel settings-card"><h2>关于 Tick Note</h2><div class="setting-row"><div><strong>版本</strong><small>0.1.0 · Windows 桌面版</small></div><span class="setting-fixed">本地优先</span></div></article>
           </div>
