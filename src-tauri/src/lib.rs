@@ -441,20 +441,34 @@ fn list_deleted_notes(db: State<'_, storage::DbState>) -> Result<Vec<NoteRecord>
     Ok(notes)
 }
 
+fn restore_note_record(
+    connection: &mut rusqlite::Connection,
+    id: &str,
+    now: i64,
+) -> Result<(), String> {
+    let tx = connection.transaction().map_err(|error| error.to_string())?;
+    let changed = tx.execute(
+        "UPDATE notes SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
+        params![now, id],
+    ).map_err(|error| error.to_string())?;
+    if changed == 0 {
+        return Err("回收站中未找到该便签".to_string());
+    }
+    let window_changed = tx.execute(
+        "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
+        params![now, id],
+    ).map_err(|error| error.to_string())?;
+    if window_changed != 1 {
+        return Err(format!("便签窗口状态不存在，无法恢复便签 {id}"));
+    }
+    tx.commit().map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn restore_note(db: State<'_, storage::DbState>, id: String) -> Result<(), String> {
     let now = now_unix();
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
-    let changed = connection.execute(
-        "UPDATE notes SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NOT NULL",
-        params![now, id],
-    ).map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("回收站中未找到该便签".to_string()); }
-    connection.execute(
-        "UPDATE note_windows SET is_hidden = 1, updated_at = ?1 WHERE note_id = ?2",
-        params![now, id],
-    ).map_err(|e| e.to_string())?;
-    Ok(())
+    restore_note_record(&mut connection, &id, now)
 }
 
 #[tauri::command]
@@ -4493,5 +4507,87 @@ mod autostart_registry_error_tests {
     #[test]
     fn successful_autostart_value_deletion_remains_successful() {
         assert!(handle_autostart_delete_result(Ok(())).is_ok());
+    }
+}
+
+
+#[cfg(test)]
+mod note_restore_transaction_tests {
+    use super::restore_note_record;
+    use crate::storage;
+    use rusqlite::Connection;
+    use std::path::Path;
+
+    fn add_deleted_note(connection: &Connection) {
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at, deleted_at) VALUES ('restore-note', 'Restore note', 1, 2, 10)",
+            [],
+        ).expect("deleted note should be inserted");
+        connection.execute(
+            "INSERT INTO note_windows (id, note_id, is_hidden, updated_at) VALUES ('restore-window', 'restore-note', 0, 2)",
+            [],
+        ).expect("previous visible window state should be inserted");
+    }
+
+    #[test]
+    fn restore_note_rolls_back_note_and_window_when_window_update_fails() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_deleted_note(&connection);
+        connection.execute_batch(
+            "CREATE TRIGGER fail_restore_window_update
+             BEFORE UPDATE OF is_hidden ON note_windows
+             BEGIN SELECT RAISE(ABORT, 'forced window-state failure'); END;",
+        ).expect("failure trigger should be installed");
+
+        let error = restore_note_record(&mut connection, "restore-note", 20)
+            .expect_err("window-state failure must fail the restore");
+        assert!(error.contains("forced window-state failure"));
+
+        let state: (Option<i64>, bool) = connection.query_row(
+            "SELECT n.deleted_at, w.is_hidden
+             FROM notes n JOIN note_windows w ON w.note_id = n.id
+             WHERE n.id = 'restore-note'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("note and window state should remain readable");
+        assert_eq!(state, (Some(10), false), "both writes must roll back");
+    }
+
+    #[test]
+    fn restore_note_commits_note_and_hidden_window_together() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_deleted_note(&connection);
+
+        restore_note_record(&mut connection, "restore-note", 20)
+            .expect("note and window should restore together");
+
+        let state: (Option<i64>, bool, i64) = connection.query_row(
+            "SELECT n.deleted_at, w.is_hidden, n.updated_at
+             FROM notes n JOIN note_windows w ON w.note_id = n.id
+             WHERE n.id = 'restore-note'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).expect("restored note state should be readable");
+        assert_eq!(state, (None, true, 20));
+    }
+
+    #[test]
+    fn restore_note_rejects_missing_window_state_without_restoring_note() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at, deleted_at) VALUES ('orphan-note', 'Orphan note', 1, 2, 10)",
+            [],
+        ).expect("deleted note should be inserted without a window");
+
+        let error = restore_note_record(&mut connection, "orphan-note", 20)
+            .expect_err("missing window state must not report success");
+        assert!(error.contains("便签窗口状态不存在"));
+
+        let deleted_at: Option<i64> = connection.query_row(
+            "SELECT deleted_at FROM notes WHERE id = 'orphan-note'",
+            [],
+            |row| row.get(0),
+        ).expect("note state should remain readable");
+        assert_eq!(deleted_at, Some(10));
     }
 }
