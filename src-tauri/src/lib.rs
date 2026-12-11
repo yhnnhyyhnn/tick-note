@@ -2173,10 +2173,11 @@ fn toggle_all_note_windows(app: &AppHandle) {
         let Some(note_id) = window.label().strip_prefix("note-") else { continue; };
         let persist_result = {
             let state = app.state::<storage::DbState>();
-            match state.0.lock() {
+            let result = match state.0.lock() {
                 Ok(connection) => persist_note_window_visible(&connection, note_id),
                 Err(error) => Err(format!("Failed to lock database for note visibility: {error}")),
-            }
+            };
+            result
         };
         if let Err(persist_error) = persist_result {
             // Keep native visibility aligned with the still-hidden database state.
