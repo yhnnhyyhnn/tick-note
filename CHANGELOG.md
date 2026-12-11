@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Report Windows autostart registry deletion failures instead of falsely confirming that sign-in startup was disabled.
 - Record native note-window position restoration and save-before-hide event delivery failures in the shared app diagnostics log.
 - Record reminder popup show/focus/build and management UI event delivery failures without changing OS notification delivery or retry semantics.
 - Record tray menu, tray click, global shortcut, and notification navigation failures in the shared app diagnostics log instead of silently discarding errors.

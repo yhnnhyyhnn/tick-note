@@ -2180,6 +2180,14 @@ fn get_autostart_enabled() -> Result<bool, String> {
 #[tauri::command]
 fn get_autostart_enabled() -> Result<bool, String> { Ok(false) }
 
+fn handle_autostart_delete_result(result: std::io::Result<()>) -> Result<(), String> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Failed to remove Tick Note startup entry: {error}")),
+    }
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
@@ -2191,7 +2199,7 @@ fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
         let command = format!("\"{}\" --background", executable.display());
         key.set_value("Tick Note", &command).map_err(|e| e.to_string())?;
     } else {
-        let _ = key.delete_value("Tick Note");
+        handle_autostart_delete_result(key.delete_value("Tick Note"))?;
     }
     Ok(())
 }
@@ -4453,5 +4461,29 @@ mod app_diagnostic_log_tests {
             .expect("current log should be readable");
         assert!(current.contains("[test] after rotation"));
         std::fs::remove_dir_all(directory).expect("temporary directory should be removed");
+    }
+}
+
+
+#[cfg(test)]
+mod autostart_registry_error_tests {
+    use super::handle_autostart_delete_result;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn deleting_missing_autostart_value_is_idempotent_success() {
+        assert!(handle_autostart_delete_result(Err(Error::from(ErrorKind::NotFound))).is_ok());
+    }
+
+    #[test]
+    fn deleting_autostart_value_propagates_permission_errors() {
+        let result = handle_autostart_delete_result(Err(Error::from(ErrorKind::PermissionDenied)));
+        let error = result.expect_err("permission failure must be reported");
+        assert!(error.contains("Failed to remove Tick Note startup entry"));
+    }
+
+    #[test]
+    fn successful_autostart_value_deletion_remains_successful() {
+        assert!(handle_autostart_delete_result(Ok(())).is_ok());
     }
 }
