@@ -184,10 +184,16 @@ fn recover_existing_note_window_position(window: &tauri::WebviewWindow, app: &Ap
     };
     let restored_x = clamp_window_axis(x, width, monitor.x, monitor.width);
     let restored_y = clamp_window_axis(y, height, monitor.y, monitor.height);
-    let _ = window.set_position(tauri::PhysicalPosition::new(
+    if let Err(error) = window.set_position(tauri::PhysicalPosition::new(
         restored_x.round() as i32,
         restored_y.round() as i32,
-    ));
+    )) {
+        log_app_diagnostic(
+            app,
+            "note-window-geometry",
+            &format!("Could not recover position for {}: {error}", window.label()),
+        );
+    }
 }
 
 fn persist_note_window_visible_state(
@@ -300,10 +306,16 @@ fn create_note_window(
     );
     let window = builder.build().map_err(|e| e.to_string())?;
     if let Some((x, y)) = restored_position {
-        let _ = window.set_position(tauri::PhysicalPosition::new(
+        if let Err(error) = window.set_position(tauri::PhysicalPosition::new(
             x.round() as i32,
             y.round() as i32,
-        ));
+        )) {
+            log_app_diagnostic(
+                &app,
+                "note-window-geometry",
+                &format!("Could not apply saved position for note {id}: {error}"),
+            );
+        }
     }
     if let Err(error) = window.show() {
         return Err(rollback_note_window_show(&window, error.to_string()));
@@ -2668,7 +2680,13 @@ pub fn run() {
                         }
                         // Native close (for example Alt+F4) must use the same awaited
                         // save path as the note toolbar and tray bulk-hide action.
-                        let _ = window.emit("request-hide-note-window", ());
+                        if let Err(error) = window.emit("request-hide-note-window", ()) {
+                            log_app_diagnostic(
+                                window.app_handle(),
+                                "note-window-close",
+                                &format!("Could not deliver save-before-hide request for {}: {error}", window.label()),
+                            );
+                        }
                     }
                     WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                         if let Err(error) = persist_note_window(window) {
