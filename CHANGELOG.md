@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Fixed
+- Suppress due and pending reminder delivery for archived tasks; unarchiving an active task restores eligibility.
 - Restore note windows inside connected monitor work areas when a saved display is disconnected or the window is partially off-screen; retain monitor identity and DPI scale across restarts.
 - Allow snoozing a fired one-shot reminder even though its parent schedule is automatically disabled; paused recurring reminders remain ineligible.
 
