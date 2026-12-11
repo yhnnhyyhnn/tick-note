@@ -1,0 +1,27 @@
+# Changelog
+
+本文件记录开发过程中的用户可见变化。当前条目属于 0.1.0 开发基线，不表示该版本已正式发布。
+
+## 0.1.0 — Unreleased
+
+### Added
+- Draggable desktop sticky notes with quick editing and automatic saving.
+- Task management with list, board, and calendar views.
+- Direct task editing from board cards and calendar entries.
+- Task sorting by due date, priority, creation time, update time, and title, with ascending/descending direction.
+- Categories and tags for tasks and notes.
+- Global search across notes and tasks.
+- Reminder management, recurring schedules, bounded delivery retries, and durable snooze actions.
+- Dashboard metrics, weekly trend, recent notes, and date-range analytics.
+- Recycle bins for notes and tasks.
+- SQLite backup and restore workflows.
+
+### Improved
+- Monthly recurrence remains anchored to the original schedule date.
+- Analytics and weekly summaries use local-calendar boundaries and deterministic daylight-saving-time handling.
+- Restoring a backup refreshes management data and recreates visible note windows.
+
+### Verification status
+- Frontend build and automated Rust checks/tests run in CI.
+- Windows NSIS/MSI installer packaging runs in CI.
+- Real Windows runtime acceptance (install/upgrade/uninstall, WebView2, tray, notifications, multi-monitor/DPI, sleep/resume, and backup/restore) is still pending. See the Windows acceptance checklist.
