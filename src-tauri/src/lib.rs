@@ -160,7 +160,7 @@ fn resolve_saved_note_window_position(
     let physical_height = height * scale;
     let clamped_x = clamp_window_axis(physical_x, physical_width, monitor.x, monitor.width);
     let clamped_y = clamp_window_axis(physical_y, physical_height, monitor.y, monitor.height);
-    Some((clamped_x / scale, clamped_y / scale))
+    Some((clamped_x, clamped_y))
 }
 
 fn recover_existing_note_window_position(window: &tauri::WebviewWindow, app: &AppHandle) {
@@ -256,16 +256,19 @@ fn create_note_window(
     .always_on_top(always_on_top)
     .skip_taskbar(true)
     .resizable(true)
-    .visible(true);
+    .visible(false);
     let monitors = note_monitor_work_areas(&app);
     let restored_position = resolve_saved_note_window_position(
         x, y, width, height, monitor_id.as_deref(), saved_scale_factor, &monitors,
     );
-    let builder = match restored_position {
-        Some((x, y)) => builder.position(x, y),
-        None => builder,
-    };
-    builder.build().map_err(|e| e.to_string())?;
+    let window = builder.build().map_err(|e| e.to_string())?;
+    if let Some((x, y)) = restored_position {
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            x.round() as i32,
+            y.round() as i32,
+        ));
+    }
+    window.show().map_err(|e| e.to_string())?;
 
     Ok(label)
 }
@@ -2764,7 +2767,7 @@ mod note_window_monitor_restore_tests {
             Some(1400.0), Some(100.0), 360.0, 300.0,
             Some("DISPLAY2"), 1.5, &monitors,
         ).unwrap();
-        assert_eq!(position, (1680.0, 120.0));
+        assert_eq!(position, (2100.0, 150.0));
     }
 
     #[test]
