@@ -221,7 +221,6 @@ fn rollback_note_window_show(
     }
 }
 
-#[tauri::command]
 fn prepare_note_window_record(
     connection: &mut rusqlite::Connection,
     id: &str,
@@ -268,6 +267,7 @@ fn prepare_note_window_record(
     Ok(state)
 }
 
+#[tauri::command]
 fn create_note_window(
     app: AppHandle,
     db: State<'_, storage::DbState>,
