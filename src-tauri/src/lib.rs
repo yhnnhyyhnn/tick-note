@@ -1799,6 +1799,9 @@ fn toggle_all_note_windows(app: &AppHandle) {
     for window in windows {
         // A hidden webview may have been edited through the management center.
         let _ = window.emit("refresh-note-window", ());
+        // The display layout may have changed while the app was running. Apply the
+        // same monitor-aware recovery used by the single-note reopen path.
+        recover_existing_note_window_position(&window, app);
         let _ = window.show();
         if let Some(note_id) = window.label().strip_prefix("note-") {
             let state = app.state::<storage::DbState>();
