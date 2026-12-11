@@ -6,10 +6,11 @@
   "scripts": {
     "dev": "vite",
     "test:analytics": "tsc src/analytics.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck && node -e \"require('fs').writeFileSync('.test-build/package.json', JSON.stringify({type:'commonjs'}))\" && node --test tests/analytics.test.cjs",
-    "build": "npm run test:analytics && npm run test:task-sorting && vue-tsc --noEmit && vite build",
+    "build": "npm run test:analytics && npm run test:task-sorting && npm run test:backup-restore && vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:task-sorting": "tsc src/taskSorting.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck && node --test tests/task-sorting.test.cjs"
+    "test:task-sorting": "tsc src/taskSorting.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck && node --test tests/task-sorting.test.cjs",
+    "test:backup-restore": "tsc src/backupRestoreStatus.ts --target ES2022 --module commonjs --moduleResolution node --outDir .test-build --skipLibCheck && node -e \"require('fs').writeFileSync('.test-build/package.json', JSON.stringify({type:'commonjs'}))\" && node --test tests/backup-restore-status.test.cjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",
