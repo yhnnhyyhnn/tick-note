@@ -2369,3 +2369,90 @@ mod notification_activation_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod historical_task_analytics_tests {
+    use super::{query_historical_task_analytics, HistoricalAnalyticsDay};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn historical_metrics_count_completion_transitions_and_as_of_overdue_state() {
+        let connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        let tracking_started_at: i64 = connection.query_row(
+            "SELECT CAST(value AS INTEGER) FROM task_history_metadata WHERE key = 'tracking_started_at'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('repeat-completion', 'Repeat completion', 'todo', ?1, ?2, ?2)",
+            params![tracking_started_at - 1, tracking_started_at + 1],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('restored-overdue', 'Restored overdue', 'todo', ?1, ?2, ?2)",
+            params![tracking_started_at - 1, tracking_started_at + 1],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at) VALUES ('archived-overdue', 'Archived overdue', 'todo', ?1, ?2, ?2)",
+            params![tracking_started_at - 1, tracking_started_at + 1],
+        ).unwrap();
+
+        connection.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1 WHERE id = 'repeat-completion'",
+            params![tracking_started_at + 20],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET status = 'todo', completed_at = NULL, updated_at = ?1 WHERE id = 'repeat-completion'",
+            params![tracking_started_at + 30],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET status = 'completed', completed_at = ?1, updated_at = ?1 WHERE id = 'repeat-completion'",
+            params![tracking_started_at + 40],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = 'restored-overdue'",
+            params![tracking_started_at + 50],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET archived_at = ?1, updated_at = ?1 WHERE id = 'archived-overdue'",
+            params![tracking_started_at + 60],
+        ).unwrap();
+        connection.execute(
+            "UPDATE tasks SET deleted_at = NULL, updated_at = ?1 WHERE id = 'restored-overdue'",
+            params![tracking_started_at + 70],
+        ).unwrap();
+
+        let result = query_historical_task_analytics(&connection, vec![
+            HistoricalAnalyticsDay {
+                start: tracking_started_at - 100,
+                end: tracking_started_at - 1,
+            },
+            HistoricalAnalyticsDay {
+                start: tracking_started_at - 100,
+                end: tracking_started_at + 100,
+            },
+        ]).expect("historical analytics should query successfully");
+
+        assert_eq!(result.tracking_started_at, tracking_started_at);
+        assert_eq!(result.points[0].completed_count, None);
+        assert_eq!(result.points[0].overdue_count, None);
+        assert_eq!(result.points[0].is_partial, false);
+        assert_eq!(result.points[1].completed_count, Some(2), "re-completion after reopening is a second completion event");
+        assert_eq!(result.points[1].overdue_count, Some(1), "restored overdue tasks count, archived tasks do not");
+        assert_eq!(result.points[1].is_partial, true, "the first tracked calendar day is marked partial");
+    }
+
+    #[test]
+    fn historical_analytics_rejects_invalid_or_oversized_day_ranges() {
+        let connection = storage::open(Path::new(":memory:")).expect("database should initialize");
+        assert!(query_historical_task_analytics(&connection, vec![
+            HistoricalAnalyticsDay { start: 10, end: 10 }
+        ]).is_err());
+        assert!(query_historical_task_analytics(&connection, (0..32).map(|day| {
+            HistoricalAnalyticsDay { start: day, end: day + 1 }
+        }).collect()).is_err());
+    }
+}
