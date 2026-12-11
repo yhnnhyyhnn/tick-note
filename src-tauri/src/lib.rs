@@ -1591,14 +1591,26 @@ fn toggle_all_note_windows(app: &AppHandle) {
         .filter(|window| window.label().starts_with("note-"))
         .collect();
     let should_hide = windows.iter().any(|window| window.is_visible().unwrap_or(false));
+
+    if should_hide {
+        // Let each Vue surface flush its debounced edit before the native window hides.
+        // The individual hide command updates the persisted hidden flag only after save succeeds.
+        for window in windows {
+            let _ = window.emit("request-hide-note-window", ());
+        }
+        return;
+    }
+
     for window in windows {
-        if should_hide { let _ = window.hide(); } else { let _ = window.show(); }
+        // A hidden webview may have been edited through the management center.
+        let _ = window.emit("refresh-note-window", ());
+        let _ = window.show();
         if let Some(note_id) = window.label().strip_prefix("note-") {
             let state = app.state::<storage::DbState>();
             if let Ok(connection) = state.0.lock() {
                 let _ = connection.execute(
-                    "UPDATE note_windows SET is_hidden = ?1, updated_at = ?2 WHERE note_id = ?3",
-                    params![should_hide, now_unix(), note_id],
+                    "UPDATE note_windows SET is_hidden = 0, updated_at = ?1 WHERE note_id = ?2",
+                    params![now_unix(), note_id],
                 );
             };
         }
