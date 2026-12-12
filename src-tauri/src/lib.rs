@@ -2558,6 +2558,13 @@ fn show_management_center(app: AppHandle) -> Result<(), String> {
     window.set_focus().map_err(|e| e.to_string())
 }
 
+fn startup_initialization_error(
+    context: &str,
+    error: impl std::fmt::Display,
+) -> std::io::Error {
+    std::io::Error::other(format!("{context}: {error}"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2569,11 +2576,16 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let app_data_dir = app.path().app_data_dir().expect("Unable to resolve app data directory");
-            std::fs::create_dir_all(&app_data_dir).expect("Unable to create app data directory");
+            let app_data_dir = app.path().app_data_dir().map_err(|error| {
+                startup_initialization_error("Unable to resolve Tick Note app data directory", error)
+            })?;
+            std::fs::create_dir_all(&app_data_dir).map_err(|error| {
+                startup_initialization_error("Unable to create Tick Note app data directory", error)
+            })?;
             let db_path = app_data_dir.join("tick-note.sqlite");
-            let connection = storage::open(&db_path)
-                .expect("Unable to initialize Tick Note database");
+            let connection = storage::open(&db_path).map_err(|error| {
+                startup_initialization_error("Unable to initialize Tick Note database", error)
+            })?;
             app.manage(storage::DbState(std::sync::Mutex::new(connection), db_path));
 
             use tauri_plugin_notification::NotificationExt;
@@ -4840,5 +4852,26 @@ mod autostart_registry_read_tests {
             Err(Error::new(ErrorKind::PermissionDenied, "access denied"))
         });
         assert!(result.expect_err("access denial must not look disabled").contains("Failed to read"));
+    }
+}
+
+
+#[cfg(test)]
+mod startup_initialization_error_tests {
+    use super::startup_initialization_error;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn startup_initialization_errors_keep_context_and_original_message() {
+        let error = startup_initialization_error(
+            "Unable to initialize Tick Note database",
+            "database is locked",
+        );
+
+        assert_eq!(error.kind(), ErrorKind::Other);
+        assert_eq!(
+            error.to_string(),
+            "Unable to initialize Tick Note database: database is locked"
+        );
     }
 }
