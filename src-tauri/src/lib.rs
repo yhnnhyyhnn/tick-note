@@ -1535,6 +1535,68 @@ fn due_reminder_query() -> String {
     )
 }
 
+fn persist_inactive_reminder_suppression(
+    connection: &mut rusqlite::Connection,
+    execution_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    let tx = connection.transaction().map_err(|error| {
+        format!("Could not start inactive reminder suppression transaction: {error}")
+    })?;
+    tx.execute(
+        "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_inactive'
+         WHERE id = ?1 AND delivery_status = 'pending'",
+        params![execution_id],
+    ).map_err(|error| format!("Could not skip inactive reminder execution {execution_id}: {error}"))?;
+    tx.execute(
+        "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id = ?2",
+        params![now, execution_id],
+    ).map_err(|error| format!("Could not clear retry state for inactive execution {execution_id}: {error}"))?;
+    tx.execute(
+        "UPDATE reminder_snoozes SET status = 'cancelled' WHERE snoozed_execution_id = ?1 AND status = 'pending'",
+        params![execution_id],
+    ).map_err(|error| format!("Could not cancel snooze for inactive execution {execution_id}: {error}"))?;
+    tx.commit().map_err(|error| {
+        format!("Could not commit inactive reminder suppression for {execution_id}: {error}")
+    })
+}
+
+fn persist_reminder_delivery_result(
+    connection: &mut rusqlite::Connection,
+    execution_id: &str,
+    status: &str,
+    error: Option<&str>,
+    now: i64,
+    terminal_snooze_status: Option<&str>,
+) -> Result<(), String> {
+    let tx = connection.transaction().map_err(|cause| {
+        format!("Could not start reminder delivery result transaction: {cause}")
+    })?;
+    let changed = tx.execute(
+        "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
+        params![status, error, execution_id],
+    ).map_err(|cause| format!("Could not persist execution {execution_id} delivery status: {cause}"))?;
+    if changed != 1 {
+        return Err(format!("Reminder execution {execution_id} disappeared before delivery result persistence"));
+    }
+    let changed = tx.execute(
+        "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
+        params![error, now, execution_id],
+    ).map_err(|cause| format!("Could not persist delivery state for {execution_id}: {cause}"))?;
+    if changed != 1 {
+        return Err(format!("Delivery state for reminder execution {execution_id} disappeared"));
+    }
+    if let Some(snooze_status) = terminal_snooze_status {
+        tx.execute(
+            "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
+            params![snooze_status, execution_id],
+        ).map_err(|cause| format!("Could not persist snooze status for {execution_id}: {cause}"))?;
+    }
+    tx.commit().map_err(|cause| {
+        format!("Could not commit reminder delivery result for {execution_id}: {cause}")
+    })
+}
+
 fn reminder_notice_is_eligible(
     connection: &rusqlite::Connection,
     task_id: &str,
@@ -1749,7 +1811,7 @@ fn start_reminder_scheduler(app: AppHandle) {
             // native notification call. A concurrent completion/cancellation then
             // happens either before this check (and suppresses the notice) or after
             // the OS has accepted the notification.
-            let (delivered, suppressed) = if let Ok(connection) = state.0.lock() {
+            let (delivered, suppressed) = if let Ok(mut connection) = state.0.lock() {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
                     Ok(eligible) => eligible,
                     Err(error) => {
@@ -1762,28 +1824,16 @@ fn start_reminder_scheduler(app: AppHandle) {
                     }
                 };
                 if !eligible {
-                    for result in [
-                        connection.execute(
-                            "UPDATE reminder_executions SET delivery_status = 'skipped', error_code = 'task_inactive'
-                             WHERE id = ?1 AND delivery_status = 'pending'",
-                            params![notice.execution_id],
-                        ),
-                        connection.execute(
-                            "UPDATE reminder_delivery_state SET next_attempt_at = NULL, updated_at = ?1 WHERE execution_id = ?2",
-                            params![now_unix(), notice.execution_id],
-                        ),
-                        connection.execute(
-                            "UPDATE reminder_snoozes SET status = 'cancelled' WHERE snoozed_execution_id = ?1 AND status = 'pending'",
-                            params![notice.execution_id],
-                        ),
-                    ] {
-                        if let Err(error) = result {
-                            log_app_diagnostic(
-                                &app,
-                                "reminder-scheduler",
-                                &format!("Could not persist suppression for execution {}: {error}", notice.execution_id),
-                            );
-                        }
+                    if let Err(error) = persist_inactive_reminder_suppression(
+                        &mut connection,
+                        &notice.execution_id,
+                        now_unix(),
+                    ) {
+                        log_app_diagnostic(
+                            &app,
+                            "reminder-scheduler",
+                            &format!("Could not atomically suppress execution {}: {error}", notice.execution_id),
+                        );
                     }
                     (false, true)
                 } else {
@@ -1795,37 +1845,27 @@ fn start_reminder_scheduler(app: AppHandle) {
                         .show()
                         .is_ok();
                     let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
-                    let error = if delivered { None::<String> } else { Some("notification_delivery_failed".to_string()) };
-                    for result in [
-                        connection.execute(
-                            "UPDATE reminder_executions SET delivery_status = ?1, error_code = ?2 WHERE id = ?3",
-                            params![status, error, notice.execution_id],
-                        ),
-                        connection.execute(
-                            "UPDATE reminder_delivery_state SET last_error = ?1, updated_at = ?2 WHERE execution_id = ?3",
-                            params![error, now_unix(), notice.execution_id],
-                        ),
-                    ] {
-                        if let Err(error) = result {
-                            log_app_diagnostic(
-                                &app,
-                                "reminder-scheduler",
-                                &format!("Could not persist delivery result for execution {}: {error}", notice.execution_id),
-                            );
-                        }
-                    }
-                    if delivered || notice.attempt_count >= 3 {
-                        let snooze_status = if delivered { "delivered" } else { "failed" };
-                        if let Err(error) = connection.execute(
-                            "UPDATE reminder_snoozes SET status = ?1 WHERE snoozed_execution_id = ?2 AND status = 'pending'",
-                            params![snooze_status, notice.execution_id],
-                        ) {
-                            log_app_diagnostic(
-                                &app,
-                                "reminder-scheduler",
-                                &format!("Could not persist snooze result for execution {}: {error}", notice.execution_id),
-                            );
-                        }
+                    let error = if delivered { None } else { Some("notification_delivery_failed") };
+                    let snooze_status = if delivered {
+                        Some("delivered")
+                    } else if notice.attempt_count >= 3 {
+                        Some("failed")
+                    } else {
+                        None
+                    };
+                    if let Err(persist_error) = persist_reminder_delivery_result(
+                        &mut connection,
+                        &notice.execution_id,
+                        status,
+                        error,
+                        now_unix(),
+                        snooze_status,
+                    ) {
+                        log_app_diagnostic(
+                            &app,
+                            "reminder-scheduler",
+                            &format!("Could not atomically persist delivery result for execution {}: {persist_error}", notice.execution_id),
+                        );
                     }
                     (delivered, false)
                 }
@@ -4905,6 +4945,94 @@ mod note_window_refresh_tests {
             .expect_err("refresh failure must prevent showing stale note content");
         assert!(error.contains("Failed to refresh hidden note before showing it"));
         assert!(error.contains("webview event channel closed"));
+    }
+}
+
+
+#[cfg(test)]
+mod reminder_delivery_result_transaction_tests {
+    use super::{persist_inactive_reminder_suppression, persist_reminder_delivery_result};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn add_pending_execution(connection: &rusqlite::Connection) {
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('atomic-task', 'Atomic task', 'todo', 1, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES ('atomic-reminder', 'atomic-task', 'at_time', 100, 0, 'local', 1, 100, 1, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status) VALUES ('atomic-execution', 'atomic-reminder', '100', 100, 100, 'pending')",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at) VALUES ('atomic-execution', 1, 200, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at) VALUES ('atomic-snooze', 'atomic-execution', 'atomic-execution', 300, 'pending', 1)",
+            [],
+        ).unwrap();
+    }
+
+    #[test]
+    fn delivery_result_rolls_back_execution_and_delivery_state_when_snooze_update_fails() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        add_pending_execution(&connection);
+        connection.execute_batch(
+            "CREATE TRIGGER fail_atomic_snooze_delivery
+             BEFORE UPDATE OF status ON reminder_snoozes
+             BEGIN SELECT RAISE(ABORT, 'forced snooze update failure'); END;",
+        ).unwrap();
+
+        assert!(persist_reminder_delivery_result(
+            &mut connection, "atomic-execution", "delivered", None, 400, Some("delivered")
+        ).is_err());
+
+        let state: (String, Option<String>, Option<String>, i64) = connection.query_row(
+            "SELECT e.delivery_status, e.error_code, s.last_error, s.updated_at
+             FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id
+             WHERE e.id = 'atomic-execution'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(state, ("pending".to_string(), None, None, 1));
+        let snooze: String = connection.query_row(
+            "SELECT status FROM reminder_snoozes WHERE id = 'atomic-snooze'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(snooze, "pending");
+    }
+
+    #[test]
+    fn inactive_suppression_rolls_back_all_state_when_snooze_cancellation_fails() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        add_pending_execution(&connection);
+        connection.execute_batch(
+            "CREATE TRIGGER fail_atomic_snooze_cancel
+             BEFORE UPDATE OF status ON reminder_snoozes
+             BEGIN SELECT RAISE(ABORT, 'forced snooze cancellation failure'); END;",
+        ).unwrap();
+
+        assert!(persist_inactive_reminder_suppression(
+            &mut connection, "atomic-execution", 400
+        ).is_err());
+
+        let state: (String, Option<i64>) = connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at
+             FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id
+             WHERE e.id = 'atomic-execution'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(state, ("pending".to_string(), Some(200)));
+        let snooze: String = connection.query_row(
+            "SELECT status FROM reminder_snoozes WHERE id = 'atomic-snooze'", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(snooze, "pending");
     }
 }
 
