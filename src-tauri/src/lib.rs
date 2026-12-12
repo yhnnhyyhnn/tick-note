@@ -2211,16 +2211,32 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
     Ok(BackupRestoreResult { warnings })
 }
 
+fn handle_autostart_registry_read<T>(
+    key_result: std::io::Result<T>,
+    read_value: impl FnOnce(T) -> std::io::Result<String>,
+) -> Result<bool, String> {
+    let key = match key_result {
+        Ok(key) => key,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!("Failed to open Tick Note startup registry key: {error}"));
+        }
+    };
+
+    match read_value(key) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Failed to read Tick Note startup registry value: {error}")),
+    }
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn get_autostart_enabled() -> Result<bool, String> {
     use winreg::{enums::HKEY_CURRENT_USER, RegKey};
     let current_user = RegKey::predef(HKEY_CURRENT_USER);
     let key = current_user.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    match key {
-        Ok(key) => Ok(key.get_value::<String, _>("Tick Note").is_ok()),
-        Err(_) => Ok(false),
-    }
+    handle_autostart_registry_read(key, |key| key.get_value::<String, _>("Tick Note"))
 }
 
 #[cfg(not(windows))]
@@ -4777,5 +4793,52 @@ mod tray_bulk_visibility_guard_tests {
         ]).expect_err("unknown visibility must abort the bulk toggle");
         assert!(error.contains("无法确认全部便签窗口的可见状态"));
         assert!(error.contains("native visibility query failed"));
+    }
+}
+
+
+#[cfg(test)]
+mod autostart_registry_read_tests {
+    use super::handle_autostart_registry_read;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn readable_startup_value_is_enabled() {
+        let result = handle_autostart_registry_read(Ok(()), |_| Ok("tick-note --background".to_string()));
+        assert_eq!(result.expect("read should succeed"), true);
+    }
+
+    #[test]
+    fn missing_run_key_is_disabled() {
+        let result = handle_autostart_registry_read::<()>(
+            Err(Error::new(ErrorKind::NotFound, "Run key missing")),
+            |_| Ok("unused".to_string()),
+        );
+        assert_eq!(result.expect("missing key is a normal disabled state"), false);
+    }
+
+    #[test]
+    fn denied_run_key_read_is_reported() {
+        let result = handle_autostart_registry_read::<()>(
+            Err(Error::new(ErrorKind::PermissionDenied, "access denied")),
+            |_| Ok("unused".to_string()),
+        );
+        assert!(result.expect_err("access denial must not look disabled").contains("Failed to open"));
+    }
+
+    #[test]
+    fn missing_startup_value_is_disabled() {
+        let result = handle_autostart_registry_read(Ok(()), |_| {
+            Err(Error::new(ErrorKind::NotFound, "Tick Note value missing"))
+        });
+        assert_eq!(result.expect("missing value is a normal disabled state"), false);
+    }
+
+    #[test]
+    fn denied_startup_value_read_is_reported() {
+        let result = handle_autostart_registry_read(Ok(()), |_| {
+            Err(Error::new(ErrorKind::PermissionDenied, "access denied"))
+        });
+        assert!(result.expect_err("access denial must not look disabled").contains("Failed to read"));
     }
 }
