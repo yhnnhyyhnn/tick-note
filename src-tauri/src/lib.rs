@@ -561,6 +561,26 @@ struct TaskRecord {
     updated_at: i64,
 }
 
+fn ensure_active_note_for_task(
+    connection: &rusqlite::Connection,
+    note_id: &str,
+) -> Result<(), String> {
+    let is_active: bool = connection.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM notes
+            WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL
+        )",
+        params![note_id],
+        |row| row.get(0),
+    ).map_err(|error| format!("Could not validate note {note_id} for task creation: {error}"))?;
+    if !is_active {
+        return Err(format!(
+            "Cannot create a task for note {note_id}: the note does not exist, is archived, or is in the recycle bin"
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn create_task(
     db: State<'_, storage::DbState>,
@@ -578,6 +598,9 @@ fn create_task(
     let now = now_unix();
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
+    if let Some(note_id) = note_id.as_deref() {
+        ensure_active_note_for_task(&tx, note_id)?;
+    }
     tx.execute(
         "INSERT INTO tasks (id, title, description, status, priority, category_id, due_at, created_at, updated_at) VALUES (?1, ?2, ?3, 'todo', ?4, ?5, ?6, ?7, ?7)",
         params![id, clean_title, description.unwrap_or_default(), priority.unwrap_or(2).clamp(1, 4), category_id, due_at, now],
@@ -5033,6 +5056,65 @@ mod reminder_delivery_result_transaction_tests {
             "SELECT status FROM reminder_snoozes WHERE id = 'atomic-snooze'", [], |row| row.get(0)
         ).unwrap();
         assert_eq!(snooze, "pending");
+    }
+}
+
+
+#[cfg(test)]
+mod task_note_link_validation_tests {
+    use super::ensure_active_note_for_task;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn insert_note(connection: &rusqlite::Connection, id: &str) {
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES (?1, 'Test note', 1, 1)",
+            params![id],
+        ).unwrap();
+    }
+
+    #[test]
+    fn task_creation_accepts_only_active_notes() {
+        let connection = storage::open(Path::new(":memory:")).unwrap();
+        insert_note(&connection, "active-note");
+        insert_note(&connection, "deleted-note");
+        insert_note(&connection, "archived-note");
+        connection.execute(
+            "UPDATE notes SET deleted_at = 2 WHERE id = 'deleted-note'", []
+        ).unwrap();
+        connection.execute(
+            "UPDATE notes SET archived_at = 2 WHERE id = 'archived-note'", []
+        ).unwrap();
+
+        assert!(ensure_active_note_for_task(&connection, "active-note").is_ok());
+        assert!(ensure_active_note_for_task(&connection, "deleted-note").is_err());
+        assert!(ensure_active_note_for_task(&connection, "archived-note").is_err());
+        assert!(ensure_active_note_for_task(&connection, "missing-note").is_err());
+    }
+
+    #[test]
+    fn inactive_note_validation_failure_leaves_task_and_event_tables_unchanged() {
+        let connection = storage::open(Path::new(":memory:")).unwrap();
+        insert_note(&connection, "deleted-note");
+        connection.execute(
+            "UPDATE notes SET deleted_at = 2 WHERE id = 'deleted-note'", []
+        ).unwrap();
+
+        let mut connection = connection;
+        let tx = connection.transaction().unwrap();
+        let validation = ensure_active_note_for_task(&tx, "deleted-note");
+        assert!(validation.is_err());
+        drop(tx);
+
+        let tasks: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks", [], |row| row.get(0)
+        ).unwrap();
+        let events: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM task_events", [], |row| row.get(0)
+        ).unwrap();
+        assert_eq!(tasks, 0);
+        assert_eq!(events, 0);
     }
 }
 
