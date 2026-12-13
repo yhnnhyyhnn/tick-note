@@ -954,6 +954,72 @@ fn list_deleted_tasks(db: State<'_, storage::DbState>) -> Result<Vec<TaskRecord>
     Ok(tasks)
 }
 
+fn restore_task_reminder_schedules(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    let task_status: String = tx.query_row(
+        "SELECT status FROM tasks WHERE id = ?1",
+        params![task_id],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !["todo", "in_progress"].contains(&task_status.as_str()) {
+        return Ok(());
+    }
+
+    let reminders = {
+        let mut statement = tx.prepare(
+            "SELECT id, is_enabled, next_fire_at, recurrence_rule, trigger_at, COALESCE(lead_minutes, 0)
+             FROM reminders WHERE task_id = ?1",
+        ).map_err(|error| error.to_string())?;
+        let rows = statement.query_map(params![task_id], |row| Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, bool>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<i64>>(4)?,
+            row.get::<_, i64>(5)?,
+        ))).map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?
+    };
+
+    for (reminder_id, enabled, next_fire_at, recurrence_rule, trigger_at, lead_minutes) in reminders {
+        // A manually paused reminder stays paused, regardless of how much time
+        // elapsed while its parent task was in the recycle bin.
+        if !enabled || next_fire_at.map(|value| value > now).unwrap_or(false) {
+            continue;
+        }
+
+        let next_recurring_fire = match (recurrence_rule.as_deref(), trigger_at) {
+            (Some(rule @ ("daily" | "weekly" | "monthly")), Some(trigger_at)) => {
+                next_recurrence_after(
+                    reminder_recurrence_anchor(trigger_at, lead_minutes),
+                    rule,
+                    now,
+                )
+            }
+            _ => None,
+        };
+
+        if let Some(next_fire_at) = next_recurring_fire {
+            tx.execute(
+                "UPDATE reminders SET next_fire_at = ?1, updated_at = ?2 WHERE id = ?3 AND is_enabled = 1",
+                params![next_fire_at, now, reminder_id],
+            ).map_err(|error| error.to_string())?;
+        } else {
+            // Expired one-shot reminders and recurring schedules without a
+            // representable future occurrence remain disabled after restore.
+            tx.execute(
+                "UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE id = ?2 AND is_enabled = 1",
+                params![now, reminder_id],
+            ).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn restore_task_record(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
@@ -965,12 +1031,7 @@ fn restore_task_record(
     ).map_err(|e| e.to_string())?;
     if changed == 0 { return Err("Deleted task not found".to_string()); }
 
-    // Keep the enabled/disabled preference that existed before deletion. Only
-    // turn off enabled schedules whose next occurrence expired while deleted.
-    tx.execute(
-        "UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2 AND is_enabled = 1 AND (next_fire_at IS NULL OR next_fire_at <= ?1) AND (SELECT status FROM tasks WHERE id = ?2) IN ('todo', 'in_progress')",
-        params![now, id],
-    ).map_err(|e| e.to_string())?;
+    restore_task_reminder_schedules(tx, id, now)?;
     Ok(())
 }
 
@@ -5763,5 +5824,68 @@ mod multiple_task_reminder_schedule_tests {
             ("first".to_string(), "pending".to_string()),
             ("second".to_string(), "pending".to_string()),
         ]);
+    }
+}
+
+
+
+#[cfg(test)]
+mod recurring_reminder_restore_tests {
+    use super::restore_task_record;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn restore_advances_overdue_recurring_reminders_but_preserves_pause_and_expires_one_shots() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        let now = super::now_unix();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, deleted_at, created_at, updated_at)
+             VALUES ('task', 'Task', 'todo', ?1, 1, 1)",
+            params![now - 1],
+        ).unwrap();
+
+        for (id, rule, trigger_at, enabled) in [
+            ("daily", Some("daily"), now - 10 * 86_400, 1_i64),
+            ("weekly", Some("weekly"), now - 30 * 86_400, 1),
+            ("monthly", Some("monthly"), now - 120 * 86_400, 1),
+            ("paused", Some("daily"), now - 10 * 86_400, 0),
+            ("one-shot", None, now - 10 * 86_400, 1),
+        ] {
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, is_enabled, next_fire_at, created_at, updated_at)
+                 VALUES (?1, 'task', 'at_time', ?2, 0, ?3, ?4, ?2, 1, 1)",
+                params![id, trigger_at, rule, enabled],
+            ).unwrap();
+        }
+
+        {
+            let tx = connection.transaction().unwrap();
+            restore_task_record(&tx, "task", now).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let states: Vec<(String, bool, Option<i64>)> = {
+            let mut statement = connection.prepare(
+                "SELECT id, is_enabled, next_fire_at FROM reminders ORDER BY id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        for (id, enabled, next_fire_at) in states {
+            match id.as_str() {
+                "daily" | "weekly" | "monthly" => {
+                    assert!(enabled, "{id} recurring reminder should remain enabled");
+                    assert!(next_fire_at.unwrap() > now, "{id} should advance to a future occurrence");
+                }
+                "paused" => {
+                    assert!(!enabled, "manually paused recurring reminder should stay paused");
+                    assert_eq!(next_fire_at, Some(now - 10 * 86_400));
+                }
+                "one-shot" => assert!(!enabled, "expired one-shot reminder should be disabled"),
+                _ => unreachable!(),
+            }
+        }
     }
 }
