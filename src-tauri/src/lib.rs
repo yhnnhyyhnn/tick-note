@@ -874,6 +874,13 @@ fn update_task_reminder_schedule(
     task_status: &str,
     now: i64,
 ) -> Result<(), String> {
+    // A reminder edit or an additional reminder may call this helper even
+    // when the task's shared due date is unchanged. Do not rewind recurring
+    // reminders whose next_fire_at has already advanced to a later occurrence.
+    if previous_due_at == due_at {
+        return Ok(());
+    }
+
     if let Some(due) = due_at {
         tx.execute(
             "UPDATE reminders SET trigger_at = ?1, next_fire_at = CASE WHEN is_enabled = 1 THEN ?1 - COALESCE(lead_minutes, 0) * 60 ELSE next_fire_at END, updated_at = ?2 WHERE task_id = ?3",
@@ -5806,11 +5813,27 @@ mod multiple_task_reminder_schedule_tests {
     }
 
     #[test]
-    fn unchanged_task_due_date_does_not_cancel_other_reminders() {
+    fn unchanged_task_due_date_preserves_advanced_sibling_schedules_and_deliveries() {
         let mut connection = seeded_connection();
+        connection.execute(
+            "UPDATE reminders SET next_fire_at = CASE id WHEN 'first' THEN 1500 ELSE 2500 END",
+            [],
+        ).unwrap();
         let tx = connection.transaction().unwrap();
         update_task_reminder_schedule(&tx, "task", Some(500), Some(500), "todo", 200).unwrap();
         tx.commit().unwrap();
+
+        let schedules: Vec<(String, i64)> = {
+            let mut statement = connection.prepare(
+                "SELECT id, next_fire_at FROM reminders WHERE task_id = 'task' ORDER BY id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(schedules, vec![
+            ("first".to_string(), 1500),
+            ("second".to_string(), 2500),
+        ]);
 
         let statuses: Vec<(String, String)> = {
             let mut statement = connection.prepare(
