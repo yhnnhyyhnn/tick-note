@@ -5847,7 +5847,8 @@ mod multiple_task_reminder_schedule_tests {
             ("first".to_string(), "pending".to_string()),
             ("second".to_string(), "pending".to_string()),
         ]);
-    }}
+    }
+}
 
 
 
