@@ -733,15 +733,12 @@ fn update_task_details(
             .map_err(|e| e.to_string())?;
         inserted_tag_ids.push(tag_id);
     }
-    if let Some(due) = due_at {
-        tx.execute(
-            "UPDATE reminders SET trigger_at = ?1, next_fire_at = CASE WHEN is_enabled = 1 THEN ?1 - COALESCE(lead_minutes, 0) * 60 ELSE next_fire_at END, updated_at = ?2 WHERE task_id = ?3",
-            params![due, now, id],
-        ).map_err(|e| e.to_string())?;
-    } else {
-        tx.execute("UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2", params![now, id])
-            .map_err(|e| e.to_string())?;
-    }
+    let previous_due_at: Option<i64> = tx.query_row(
+        "SELECT due_at FROM tasks WHERE id = ?1",
+        params![id],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    update_task_reminder_schedule(&tx, &id, previous_due_at, due_at, &status, now)?;
     if status == "completed" || status == "cancelled" {
         deactivate_task_reminders(&tx, &id, now, "task_inactive")?;
     }
@@ -866,6 +863,35 @@ fn skip_pending_reminder_deliveries(
          )",
         params![reminder_id],
     ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn update_task_reminder_schedule(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    previous_due_at: Option<i64>,
+    due_at: Option<i64>,
+    task_status: &str,
+    now: i64,
+) -> Result<(), String> {
+    if let Some(due) = due_at {
+        tx.execute(
+            "UPDATE reminders SET trigger_at = ?1, next_fire_at = CASE WHEN is_enabled = 1 THEN ?1 - COALESCE(lead_minutes, 0) * 60 ELSE next_fire_at END, updated_at = ?2 WHERE task_id = ?3",
+            params![due, now, task_id],
+        ).map_err(|e| e.to_string())?;
+    } else {
+        tx.execute(
+            "UPDATE reminders SET is_enabled = 0, updated_at = ?1 WHERE task_id = ?2",
+            params![now, task_id],
+        ).map_err(|e| e.to_string())?;
+    }
+
+    // A due-date change replaces the old occurrence. Pending executions and
+    // snoozes are independent scheduler rows, so invalidate them explicitly.
+    // Completion/cancellation uses the stronger task_inactive transition below.
+    if previous_due_at != due_at && !["completed", "cancelled"].contains(&task_status) {
+        skip_pending_task_reminder_deliveries(tx, task_id, now, "reminder_rescheduled")?;
+    }
     Ok(())
 }
 
@@ -3106,6 +3132,111 @@ mod archived_task_edit_tests {
             |row| row.get(0),
         ).expect("event count should be readable");
         assert_eq!(event_count, 0, "rejected task mutations must not append events");
+    }
+}
+
+#[cfg(test)]
+mod task_due_date_reminder_sync_tests {
+    use super::update_task_reminder_schedule;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn seeded_connection() -> rusqlite::Connection {
+        let connection = storage::open(Path::new(":memory:")).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at)
+             VALUES ('task', 'Task', 'todo', 500, 1, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder', 'task', 'at_time', 500, 0, 1, 500, 1, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution', 'reminder', '500', 500, 500, 'pending')",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+             VALUES ('execution', 1, 500, 1)",
+            [],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at)
+             VALUES ('snooze', 'execution', 'execution', 600, 'pending', 1)",
+            [],
+        ).unwrap();
+        connection
+    }
+
+    fn apply_schedule(connection: &mut rusqlite::Connection, previous: Option<i64>, due: Option<i64>, status: &str) {
+        let tx = connection.transaction().unwrap();
+        update_task_reminder_schedule(&tx, "task", previous, due, status, 200).unwrap();
+        tx.commit().unwrap();
+    }
+
+    fn delivery_state(connection: &rusqlite::Connection) -> (String, Option<i64>, String) {
+        connection.query_row(
+            "SELECT e.delivery_status, s.next_attempt_at, z.status
+             FROM reminder_executions e
+             JOIN reminder_delivery_state s ON s.execution_id = e.id
+             JOIN reminder_snoozes z ON z.snoozed_execution_id = e.id
+             WHERE e.id = 'execution'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap()
+    }
+
+    #[test]
+    fn changing_due_date_skips_old_delivery_and_cancels_snooze() {
+        let mut connection = seeded_connection();
+        apply_schedule(&mut connection, Some(500), Some(900), "todo");
+        assert_eq!(delivery_state(&connection), ("skipped".into(), None, "cancelled".into()));
+        let (trigger_at, next_fire_at): (i64, i64) = connection.query_row(
+            "SELECT trigger_at, next_fire_at FROM reminders WHERE id = 'reminder'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!((trigger_at, next_fire_at), (900, 900));
+    }
+
+    #[test]
+    fn removing_due_date_disables_reminder_and_cancels_old_delivery() {
+        let mut connection = seeded_connection();
+        apply_schedule(&mut connection, Some(500), None, "todo");
+        assert_eq!(delivery_state(&connection), ("skipped".into(), None, "cancelled".into()));
+        let (enabled,): (bool,) = connection.query_row(
+            "SELECT is_enabled FROM reminders WHERE id = 'reminder'",
+            [],
+            |row| Ok((row.get(0)?,)),
+        ).unwrap();
+        assert!(!enabled);
+    }
+
+    #[test]
+    fn metadata_only_edit_preserves_pending_delivery_and_snooze() {
+        let mut connection = seeded_connection();
+        apply_schedule(&mut connection, Some(500), Some(500), "todo");
+        assert_eq!(delivery_state(&connection), ("pending".into(), Some(500), "pending".into()));
+    }
+
+    #[test]
+    fn completed_task_uses_task_inactive_cancellation_path() {
+        let mut connection = seeded_connection();
+        let tx = connection.transaction().unwrap();
+        update_task_reminder_schedule(&tx, "task", Some(500), Some(900), "completed", 200).unwrap();
+        super::deactivate_task_reminders(&tx, "task", 200, "task_inactive").unwrap();
+        tx.commit().unwrap();
+        assert_eq!(delivery_state(&connection), ("skipped".into(), None, "cancelled".into()));
+        let error_code: String = connection.query_row(
+            "SELECT error_code FROM reminder_executions WHERE id = 'execution'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(error_code, "task_inactive");
     }
 }
 
