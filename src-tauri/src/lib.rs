@@ -1390,6 +1390,11 @@ fn create_reminder(
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
     ensure_task_can_receive_reminder(&tx, &task_id)?;
+    let (previous_due_at, task_status): (Option<i64>, String) = tx.query_row(
+        "SELECT due_at, status FROM tasks WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![task_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).map_err(|_| "Task not found or inactive".to_string())?;
     let changed = tx.execute(
         "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL AND archived_at IS NULL",
         params![due_at, now, task_id],
@@ -1399,6 +1404,9 @@ fn create_reminder(
         "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', 1, ?7, ?8, ?8)",
         params![id, task_id, if lead > 0 { "before_due" } else { "due_time" }, due_at, lead, recurrence_rule, fire_at, now],
     ).map_err(|e| e.to_string())?;
+    // The task has one shared due date. Keep every reminder aligned with it,
+    // preserving each reminder's own lead time and enabled preference.
+    update_task_reminder_schedule(&tx, &task_id, previous_due_at, Some(due_at), &task_status, now)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(id)
 }
@@ -1475,21 +1483,26 @@ fn update_reminder_schedule(
     let next_fire_at = due_at.saturating_sub(lead.saturating_mul(60));
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let task_id: String = tx.query_row(
-        "SELECT task_id FROM reminders WHERE id = ?1",
+    let (task_id, previous_due_at, task_status): (String, Option<i64>, String) = tx.query_row(
+        "SELECT r.task_id, t.due_at, t.status FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?1",
         params![id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).map_err(|_| "Reminder not found".to_string())?;
     ensure_task_can_receive_reminder(&tx, &task_id)?;
     tx.execute(
-        "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = (SELECT task_id FROM reminders WHERE id = ?3)",
-        params![due_at, now, id],
+        "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![due_at, now, task_id],
     ).map_err(|e| e.to_string())?;
     tx.execute(
         "UPDATE reminders SET trigger_at = ?1, lead_minutes = ?2, recurrence_rule = ?3, next_fire_at = ?4, updated_at = ?5 WHERE id = ?6",
         params![due_at, lead, recurrence_rule, next_fire_at, now, id],
     ).map_err(|e| e.to_string())?;
-    skip_pending_reminder_deliveries(&tx, &id, now, "reminder_rescheduled")?;
+    update_task_reminder_schedule(&tx, &task_id, previous_due_at, Some(due_at), &task_status, now)?;
+    // A metadata-only edit still replaces this reminder's occurrence, but must
+    // not cancel unrelated reminders when the shared task due date is unchanged.
+    if previous_due_at == Some(due_at) {
+        skip_pending_reminder_deliveries(&tx, &id, now, "reminder_rescheduled")?;
+    }
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -5589,3 +5602,104 @@ mod task_note_link_validation_tests {
     }
 }
 
+
+
+
+#[cfg(test)]
+mod multiple_task_reminder_schedule_tests {
+    use super::update_task_reminder_schedule;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    fn seeded_connection() -> rusqlite::Connection {
+        let connection = storage::open(Path::new(":memory:")).unwrap();
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, due_at, created_at, updated_at)
+             VALUES ('task', 'Task', 'todo', 500, 1, 1)",
+            [],
+        ).unwrap();
+        for (id, lead, enabled) in [("first", 10_i64, 1_i64), ("second", 30, 0)] {
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, is_enabled, next_fire_at, created_at, updated_at)
+                 VALUES (?1, 'task', 'before_due', 500, ?2, ?3, ?4, 1, 1)",
+                params![id, lead, enabled, 500 - lead * 60],
+            ).unwrap();
+            let execution_id = format!("{id}-execution");
+            let snooze_id = format!("{id}-snooze");
+            connection.execute(
+                "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+                 VALUES (?1, ?2, 'old', 500, 500, 'pending')",
+                params![execution_id, id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+                 VALUES (?1, 1, 500, 1)",
+                params![execution_id],
+            ).unwrap();
+            connection.execute(
+                "INSERT INTO reminder_snoozes (id, source_execution_id, snoozed_execution_id, scheduled_at, status, created_at)
+                 VALUES (?1, ?2, ?2, 600, 'pending', 1)",
+                params![snooze_id, execution_id],
+            ).unwrap();
+        }
+        connection
+    }
+
+    #[test]
+    fn due_date_change_resynchronizes_every_reminder_and_cancels_old_deliveries() {
+        let mut connection = seeded_connection();
+        let tx = connection.transaction().unwrap();
+        update_task_reminder_schedule(&tx, "task", Some(500), Some(900), "todo", 200).unwrap();
+        tx.commit().unwrap();
+
+        let schedules: Vec<(String, i64, i64, bool)> = {
+            let mut statement = connection.prepare(
+                "SELECT id, trigger_at, next_fire_at, is_enabled FROM reminders WHERE task_id = 'task' ORDER BY id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(schedules, vec![
+            ("first".to_string(), 900, 300, true),
+            ("second".to_string(), 900, -900, false),
+        ]);
+
+        let deliveries: Vec<(String, String, Option<i64>, String)> = {
+            let mut statement = connection.prepare(
+                "SELECT e.id, e.delivery_status, s.next_attempt_at, z.status
+                 FROM reminder_executions e
+                 JOIN reminder_delivery_state s ON s.execution_id = e.id
+                 JOIN reminder_snoozes z ON z.snoozed_execution_id = e.id
+                 ORDER BY e.id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(deliveries, vec![
+            ("first-execution".to_string(), "skipped".to_string(), None, "cancelled".to_string()),
+            ("second-execution".to_string(), "skipped".to_string(), None, "cancelled".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn unchanged_task_due_date_does_not_cancel_other_reminders() {
+        let mut connection = seeded_connection();
+        let tx = connection.transaction().unwrap();
+        update_task_reminder_schedule(&tx, "task", Some(500), Some(500), "todo", 200).unwrap();
+        tx.commit().unwrap();
+
+        let statuses: Vec<(String, String)> = {
+            let mut statement = connection.prepare(
+                "SELECT r.id, e.delivery_status FROM reminders r
+                 JOIN reminder_executions e ON e.reminder_id = r.id ORDER BY r.id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(statuses, vec![
+            ("first".to_string(), "pending".to_string()),
+            ("second".to_string(), "pending".to_string()),
+        ]);
+    }
+}
