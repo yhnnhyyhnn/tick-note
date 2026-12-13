@@ -658,6 +658,44 @@ fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, S
     ).map_err(|e| e.to_string())
 }
 
+fn update_task_details_record(
+    connection: &rusqlite::Connection,
+    id: &str,
+    title: &str,
+    description: &str,
+    status: &str,
+    priority: i64,
+    category_id: Option<&str>,
+    due_at: Option<i64>,
+    now: i64,
+) -> Result<(), String> {
+    let changed = connection.execute(
+        "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, category_id = ?5, due_at = ?6, completed_at = CASE WHEN ?3 = 'completed' THEN COALESCE(completed_at, ?7) ELSE NULL END, updated_at = ?7 WHERE id = ?8 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![title, description, status, priority.clamp(1, 4), category_id, due_at, now, id],
+    ).map_err(|error| format!("Could not update task {id}: {error}"))?;
+    if changed == 0 {
+        return Err("Task not found or inactive".to_string());
+    }
+    Ok(())
+}
+
+fn update_task_status_record(
+    connection: &rusqlite::Connection,
+    id: &str,
+    status: &str,
+    completed_at: Option<i64>,
+    now: i64,
+) -> Result<(), String> {
+    let changed = connection.execute(
+        "UPDATE tasks SET status = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![status, completed_at, now, id],
+    ).map_err(|error| format!("Could not update status for task {id}: {error}"))?;
+    if changed == 0 {
+        return Err("Task not found or inactive".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn update_task_details(
     db: State<'_, storage::DbState>, id: String, title: String, description: String,
@@ -675,11 +713,9 @@ fn update_task_details(
     let now = now_unix();
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let changed = tx.execute(
-        "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, category_id = ?5, due_at = ?6, completed_at = CASE WHEN ?3 = 'completed' THEN COALESCE(completed_at, ?7) ELSE NULL END, updated_at = ?7 WHERE id = ?8 AND deleted_at IS NULL",
-        params![title, description, status, priority.clamp(1, 4), category_id, due_at, now, id],
-    ).map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("Task not found".to_string()); }
+    update_task_details_record(
+        &tx, &id, title, &description, &status, priority, category_id.as_deref(), due_at, now,
+    )?;
     tx.execute("DELETE FROM task_tags WHERE task_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     let mut inserted_tag_ids: Vec<String> = Vec::new();
@@ -753,11 +789,7 @@ fn update_task_status(
     let completed_at = if status == "completed" { Some(now) } else { None };
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let changed = tx.execute(
-        "UPDATE tasks SET status = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL",
-        params![status, completed_at, now, id],
-    ).map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("Task not found".to_string()); }
+    update_task_status_record(&tx, &id, &status, completed_at, now)?;
     tx.execute(
         "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json) VALUES (?1, ?2, 'status_changed', ?3, ?4)",
         params![uuid::Uuid::new_v4().to_string(), id, now, serde_json::json!({"status": status}).to_string()],
@@ -2936,6 +2968,56 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
+}
+
+#[cfg(test)]
+mod archived_task_edit_tests {
+    use super::{update_task_details_record, update_task_status_record};
+    use crate::storage;
+    use std::path::Path;
+
+    #[test]
+    fn task_detail_and_status_updates_reject_inactive_tasks_without_mutation() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        for (id, deleted_at, archived_at) in [
+            ("active", None, None),
+            ("deleted", Some(10_i64), None),
+            ("archived", None, Some(10_i64)),
+        ] {
+            connection.execute(
+                "INSERT INTO tasks (id, title, description, status, priority, created_at, updated_at, deleted_at, archived_at)
+                 VALUES (?1, 'Original title', 'Original description', 'todo', 2, 1, 1, ?2, ?3)",
+                rusqlite::params![id, deleted_at, archived_at],
+            ).expect("task fixture should be inserted");
+        }
+
+        assert!(update_task_details_record(
+            &connection, "active", "Updated", "New description", "in_progress", 3, None, Some(500), 20,
+        ).is_ok());
+        assert!(update_task_status_record(&connection, "active", "completed", Some(21), 21).is_ok());
+
+        for id in ["deleted", "archived", "missing"] {
+            assert!(update_task_details_record(
+                &connection, id, "Should not update", "Should not update", "in_progress", 4, None, Some(900), 30,
+            ).is_err());
+            assert!(update_task_status_record(&connection, id, "completed", Some(31), 31).is_err());
+        }
+
+        let (title, description, status, priority, due_at, updated_at): (String, String, String, i64, Option<i64>, i64) =
+            connection.query_row(
+                "SELECT title, description, status, priority, due_at, updated_at FROM tasks WHERE id = 'archived'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            ).expect("archived task should remain readable");
+        assert_eq!((title.as_str(), description.as_str(), status.as_str()), ("Original title", "Original description", "todo"));
+        assert_eq!((priority, due_at, updated_at), (2, None, 1));
+        let event_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = 'archived'",
+            [],
+            |row| row.get(0),
+        ).expect("event count should be readable");
+        assert_eq!(event_count, 0, "rejected task mutations must not append events");
+    }
 }
 
 #[cfg(test)]
