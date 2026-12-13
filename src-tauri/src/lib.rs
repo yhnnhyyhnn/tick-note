@@ -1261,6 +1261,27 @@ struct ReminderRecord {
     last_delivery_error: Option<String>,
 }
 
+fn ensure_task_can_receive_reminder(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<(), String> {
+    let state: Option<(String, Option<i64>, Option<i64>)> = connection.query_row(
+        "SELECT status, deleted_at, archived_at FROM tasks WHERE id = ?1",
+        params![task_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional().map_err(|error| format!("Could not validate task {task_id} for reminder: {error}"))?;
+
+    let Some((status, deleted_at, archived_at)) = state else {
+        return Err("Task not found".to_string());
+    };
+    if deleted_at.is_some() || archived_at.is_some()
+        || !["todo", "in_progress"].contains(&status.as_str())
+    {
+        return Err("Only active, non-archived tasks can have reminders".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn create_reminder(
     db: State<'_, storage::DbState>,
@@ -1280,11 +1301,12 @@ fn create_reminder(
     let id = uuid::Uuid::new_v4().to_string();
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
+    ensure_task_can_receive_reminder(&tx, &task_id)?;
     let changed = tx.execute(
-        "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+        "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL AND archived_at IS NULL",
         params![due_at, now, task_id],
     ).map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("Task not found".to_string()); }
+    if changed == 0 { return Err("Task not found or inactive".to_string()); }
     tx.execute(
         "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', 1, ?7, ?8, ?8)",
         params![id, task_id, if lead > 0 { "before_due" } else { "due_time" }, due_at, lead, recurrence_rule, fire_at, now],
@@ -1321,31 +1343,33 @@ fn set_reminder_enabled(
     enabled: bool,
 ) -> Result<(), String> {
     let now = now_unix();
-    let connection = db.0.lock().map_err(|e| e.to_string())?;
+    let mut connection = db.0.lock().map_err(|e| e.to_string())?;
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
     if enabled {
-        let (next_fire_at, status, deleted_at): (Option<i64>, String, Option<i64>) = connection.query_row(
-            "SELECT r.next_fire_at, t.status, t.deleted_at FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?1",
+        let task_id: String = tx.query_row(
+            "SELECT task_id FROM reminders WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         ).map_err(|_| "Reminder not found".to_string())?;
-        if deleted_at.is_some() || status == "completed" || status == "cancelled" {
-            return Err("Cannot enable reminders for deleted, completed, or cancelled tasks".to_string());
-        }
+        ensure_task_can_receive_reminder(&tx, &task_id)?;
+        let next_fire_at: Option<i64> = tx.query_row(
+            "SELECT next_fire_at FROM reminders WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        ).map_err(|_| "Reminder not found".to_string())?;
         if next_fire_at.map(|value| value <= now).unwrap_or(true) {
             return Err("This reminder has no future occurrence; update the task due date first".to_string());
         }
     }
-    let mut connection = connection;
-    let tx = connection.unchecked_transaction().map_err(|e| e.to_string())?;
     let changed = tx.execute(
         "UPDATE reminders SET is_enabled = ?1, updated_at = ?2 WHERE id = ?3",
         params![enabled, now, id],
     ).map_err(|e| e.to_string())?;
+    if changed == 0 { return Err("Reminder not found".to_string()); }
     if !enabled {
         skip_pending_reminder_deliveries(&tx, &id, now, "reminder_paused")?;
     }
     tx.commit().map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("Reminder not found".to_string()); }
     Ok(())
 }
 
@@ -1368,14 +1392,12 @@ fn update_reminder_schedule(
     let next_fire_at = due_at.saturating_sub(lead.saturating_mul(60));
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let (status, deleted_at): (String, Option<i64>) = tx.query_row(
-        "SELECT t.status, t.deleted_at FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE r.id = ?1",
+    let task_id: String = tx.query_row(
+        "SELECT task_id FROM reminders WHERE id = ?1",
         params![id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     ).map_err(|_| "Reminder not found".to_string())?;
-    if deleted_at.is_some() || !["todo", "in_progress"].contains(&status.as_str()) {
-        return Err("Only active tasks can have their reminder schedule edited".to_string());
-    }
+    ensure_task_can_receive_reminder(&tx, &task_id)?;
     tx.execute(
         "UPDATE tasks SET due_at = ?1, updated_at = ?2 WHERE id = (SELECT task_id FROM reminders WHERE id = ?3)",
         params![due_at, now, id],
@@ -2891,6 +2913,64 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
+}
+
+#[cfg(test)]
+mod reminder_task_eligibility_tests {
+    use super::ensure_task_can_receive_reminder;
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn only_active_non_archived_tasks_can_receive_reminders() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        for (id, status, deleted_at, archived_at) in [
+            ("todo", "todo", None, None),
+            ("in-progress", "in_progress", None, None),
+            ("completed", "completed", None, None),
+            ("cancelled", "cancelled", None, None),
+            ("deleted", "todo", Some(10_i64), None),
+            ("archived", "todo", None, Some(10_i64)),
+        ] {
+            connection.execute(
+                "INSERT INTO tasks (id, title, status, created_at, updated_at, deleted_at, archived_at)
+                 VALUES (?1, ?1, ?2, 1, 1, ?3, ?4)",
+                params![id, status, deleted_at, archived_at],
+            ).expect("task fixture should be inserted");
+        }
+
+        assert!(ensure_task_can_receive_reminder(&connection, "todo").is_ok());
+        assert!(ensure_task_can_receive_reminder(&connection, "in-progress").is_ok());
+        for id in ["completed", "cancelled", "deleted", "archived", "missing"] {
+            assert!(
+                ensure_task_can_receive_reminder(&connection, id).is_err(),
+                "{id} must not receive a reminder"
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_reminder_creation_leaves_task_and_reminder_rows_unchanged() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at, archived_at)
+             VALUES ('archived', 'Archived', 'todo', 1, 1, 2)",
+            [],
+        ).expect("archived task should be inserted");
+
+        let tx = connection.transaction().expect("transaction should start");
+        assert!(ensure_task_can_receive_reminder(&tx, "archived").is_err());
+        drop(tx);
+
+        let (due_at, reminder_count): (Option<i64>, i64) = connection.query_row(
+            "SELECT due_at, (SELECT COUNT(*) FROM reminders) FROM tasks WHERE id = 'archived'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("task state should be readable");
+        assert_eq!(due_at, None);
+        assert_eq!(reminder_count, 0);
+    }
 }
 
 #[cfg(test)]
