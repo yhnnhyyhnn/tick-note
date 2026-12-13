@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getAnalyticsBounds, getAnalyticsMetrics, getHistoricalAnalyticsDays } from "./analytics";
 import { sortTasks, type TaskSortDirection, type TaskSortField } from "./taskSorting";
 import { getBackupRestoreStatus, type BackupRestoreResult } from "./backupRestoreStatus";
+import { SerializedNoteSaveQueue } from "./noteSaveQueue";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 
 const params = new URLSearchParams(window.location.search);
@@ -306,6 +307,7 @@ function handleGlobalSearchKeydown(event: KeyboardEvent) {
 const noteSearch = ref("");
 const filteredNotes = computed(() => notes.value.filter((note) => { const metadata = [note.category_name ?? "", ...note.tag_ids.map(id => tags.value.find(tag => tag.id === id)?.name ?? "")].join(" "); return (note.title + " " + note.content + " " + metadata).toLowerCase().includes(noteSearch.value.toLowerCase()); }));
 let saveTimer: number | undefined;
+const noteSaveQueue = new SerializedNoteSaveQueue<{ id: string; title: string; content: string }>();
 
 async function loadNotes() {
   try {
@@ -656,8 +658,12 @@ function selectCalendarTask(id: string) {
   if (task) openTaskEditor(task);
 }
 async function persistNote(): Promise<boolean> {
+  const snapshot = { id: noteId, title: title.value, content: body.value };
   try {
-    await invoke("save_note", { id: noteId, title: title.value, content: body.value });
+    const isCurrentRevision = await noteSaveQueue.save(snapshot, async (value) => {
+      await invoke("save_note", value);
+    });
+    if (!isCurrentRevision) return false;
     saved.value = true;
     return true;
   } catch (error) {
@@ -721,6 +727,7 @@ function setNoteTheme(theme: string) {
   void persistAppearance();
 }
 function markEditing() {
+  noteSaveQueue.markDirty();
   saved.value = false;
   if (saveTimer !== undefined) window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
