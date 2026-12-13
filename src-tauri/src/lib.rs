@@ -959,20 +959,29 @@ fn restore_task_reminder_schedules(
     task_id: &str,
     now: i64,
 ) -> Result<(), String> {
+    let task_status: String = tx.query_row(
+        "SELECT status FROM tasks WHERE id = ?1",
+        params![task_id],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if !["todo", "in_progress"].contains(&task_status.as_str()) {
+        return Ok(());
+    }
+
     let reminders = {
         let mut statement = tx.prepare(
             "SELECT id, is_enabled, next_fire_at, recurrence_rule, trigger_at, COALESCE(lead_minutes, 0)
              FROM reminders WHERE task_id = ?1",
         ).map_err(|error| error.to_string())?;
-        statement.query_map(params![task_id], |row| Ok((
+        let rows = statement.query_map(params![task_id], |row| Ok((
             row.get::<_, String>(0)?,
             row.get::<_, bool>(1)?,
             row.get::<_, Option<i64>>(2)?,
             row.get::<_, Option<String>>(3)?,
             row.get::<_, Option<i64>>(4)?,
             row.get::<_, i64>(5)?,
-        ))).map_err(|error| error.to_string())?
-            .collect::<rusqlite::Result<Vec<_>>>()
+        ))).map_err(|error| error.to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?
     };
 
