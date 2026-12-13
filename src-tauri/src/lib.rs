@@ -721,6 +721,11 @@ fn update_task_details(
     let now = now_unix();
     let mut connection = db.0.lock().map_err(|e| e.to_string())?;
     let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let previous_due_at: Option<i64> = tx.query_row(
+        "SELECT due_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![id],
+        |row| row.get(0),
+    ).map_err(|_| "Task not found or inactive".to_string())?;
     update_task_details_record(
         &tx, &id, title, &description, &status, priority, category_id.as_deref(), due_at, now,
     )?;
@@ -733,11 +738,6 @@ fn update_task_details(
             .map_err(|e| e.to_string())?;
         inserted_tag_ids.push(tag_id);
     }
-    let previous_due_at: Option<i64> = tx.query_row(
-        "SELECT due_at FROM tasks WHERE id = ?1",
-        params![id],
-        |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
     update_task_reminder_schedule(&tx, &id, previous_due_at, due_at, &status, now)?;
     if status == "completed" || status == "cancelled" {
         deactivate_task_reminders(&tx, &id, now, "task_inactive")?;
