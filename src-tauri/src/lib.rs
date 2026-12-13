@@ -2147,6 +2147,34 @@ fn replace_backup_file(
     std::fs::rename(temporary, destination).map_err(|error| error.to_string())
 }
 
+fn verify_foreign_key_integrity(
+    connection: &rusqlite::Connection,
+    context: &str,
+) -> Result<(), String> {
+    let mut statement = connection.prepare("PRAGMA foreign_key_check")
+        .map_err(|error| format!("{context} foreign-key check could not run: {error}"))?;
+    let rows = statement.query_map([], |row| {
+        let table: String = row.get(0)?;
+        let rowid: Option<i64> = row.get(1)?;
+        let parent: String = row.get(2)?;
+        let constraint: i64 = row.get(3)?;
+        Ok(format!(
+            "table={table}, rowid={}, parent={parent}, constraint={constraint}",
+            rowid.map(|value| value.to_string()).unwrap_or_else(|| "NULL".to_string())
+        ))
+    }).map_err(|error| format!("{context} foreign-key check failed: {error}"))?;
+    let violations = rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|error| format!("{context} foreign-key check failed: {error}"))?;
+    if !violations.is_empty() {
+        return Err(format!(
+            "{context} foreign-key check found {} violation(s): {}",
+            violations.len(),
+            violations.join("; ")
+        ));
+    }
+    Ok(())
+}
+
 fn verify_backup_file(path: &std::path::Path) -> Result<(), String> {
     let backup = rusqlite::Connection::open(path).map_err(|e| e.to_string())?;
     let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -2154,6 +2182,7 @@ fn verify_backup_file(path: &std::path::Path) -> Result<(), String> {
     if integrity != "ok" {
         return Err(format!("Backup integrity check failed: {integrity}"));
     }
+    verify_foreign_key_integrity(&backup, "Backup")?;
     let version: i64 = backup.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
     if version != storage::CURRENT_SCHEMA_VERSION {
@@ -2228,6 +2257,7 @@ fn restore_database_connection(
     if integrity != "ok" {
         return Err(format!("Backup integrity check failed: {integrity}"));
     }
+    verify_foreign_key_integrity(source, "Backup")?;
     let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
     if version < 1 || version > storage::CURRENT_SCHEMA_VERSION {
@@ -2254,6 +2284,7 @@ fn restore_database_connection(
     if normalized_integrity != "ok" {
         return Err(format!("Migrated backup integrity check failed: {normalized_integrity}"));
     }
+    verify_foreign_key_integrity(&normalized_source, "Migrated backup")?;
     let normalized_version: i64 = normalized_source
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
@@ -3530,7 +3561,7 @@ mod reminder_retry_tests {
 
 #[cfg(test)]
 mod backup_restore_tests {
-    use super::{replace_backup_file, restore_database_connection};
+    use super::{replace_backup_file, restore_database_connection, verify_foreign_key_integrity};
     use crate::storage;
     use std::path::Path;
 
@@ -3700,6 +3731,37 @@ mod backup_restore_tests {
         assert_eq!(geometry, (Some(-1200.0), Some(80.0), 360.0, 300.0, Some("DISPLAY2".to_string()), 1.0));
         assert_eq!(source_version, 5, "the original backup must remain unchanged");
         assert_eq!(destination_version, storage::CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn backup_restore_rejects_foreign_key_violations_without_mutating_destination() {
+        let source = storage::open(Path::new(":memory:")).expect("source schema should initialize");
+        source.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        source.execute(
+            "INSERT INTO note_tasks (note_id, task_id, sort_order) VALUES ('missing-note', 'missing-task', 0)",
+            [],
+        ).expect("foreign keys are disabled for the malformed fixture");
+        let mut destination = storage::open(Path::new(":memory:")).expect("destination schema should initialize");
+        destination.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('keep-note', 'Keep me', 1, 1)",
+            [],
+        ).unwrap();
+
+        let error = restore_database_connection(&source, &mut destination)
+            .expect_err("orphan rows must be rejected before destination replacement");
+        let remaining: i64 = destination.query_row(
+            "SELECT COUNT(*) FROM notes WHERE id = 'keep-note'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(error.contains("foreign-key check found"));
+        assert!(error.contains("note_tasks"));
+        assert_eq!(remaining, 1, "foreign-key validation failure must leave destination untouched");
+    }
+
+    #[test]
+    fn foreign_key_validation_accepts_a_clean_database() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        verify_foreign_key_integrity(&connection, "Test").expect("clean database should pass");
     }
 
     #[test]
