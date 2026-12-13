@@ -2153,7 +2153,7 @@ fn verify_foreign_key_integrity(
 ) -> Result<(), String> {
     let mut statement = connection.prepare("PRAGMA foreign_key_check")
         .map_err(|error| format!("{context} foreign-key check could not run: {error}"))?;
-    let violations = statement.query_map([], |row| {
+    let rows = statement.query_map([], |row| {
         let table: String = row.get(0)?;
         let rowid: Option<i64> = row.get(1)?;
         let parent: String = row.get(2)?;
@@ -2162,8 +2162,8 @@ fn verify_foreign_key_integrity(
             "table={table}, rowid={}, parent={parent}, constraint={constraint}",
             rowid.map(|value| value.to_string()).unwrap_or_else(|| "NULL".to_string())
         ))
-    }).map_err(|error| format!("{context} foreign-key check failed: {error}"))?
-        .collect::<rusqlite::Result<Vec<_>>>()
+    }).map_err(|error| format!("{context} foreign-key check failed: {error}"))?;
+    let violations = rows.collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| format!("{context} foreign-key check failed: {error}"))?;
     if !violations.is_empty() {
         return Err(format!(
