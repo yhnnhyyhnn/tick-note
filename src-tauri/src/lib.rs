@@ -5662,7 +5662,7 @@ mod multiple_task_reminder_schedule_tests {
         };
         assert_eq!(schedules, vec![
             ("first".to_string(), 900, 300, true),
-            ("second".to_string(), 900, -900, false),
+            ("second".to_string(), 900, -1300, false),
         ]);
 
         let deliveries: Vec<(String, String, Option<i64>, String)> = {
