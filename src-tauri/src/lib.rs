@@ -2732,7 +2732,8 @@ fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
             // Preparation marks the window hidden before attempting native
             // creation. Restore the prior visible preference on failure so a
             // transient startup/backup-recovery error is retried next launch.
-            let retry_intent = match state.0.lock() {
+            let retry_state = app.state::<storage::DbState>();
+            let retry_intent = match retry_state.0.lock() {
                 Ok(connection) => retain_note_window_restore_intent(&connection, &note_id),
                 Err(lock_error) => Err(format!("Failed to lock database to preserve retry intent: {lock_error}")),
             };
