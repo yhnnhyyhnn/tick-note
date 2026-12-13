@@ -341,6 +341,41 @@ fn create_note_window(
     Ok(label)
 }
 
+fn save_note_record(
+    connection: &rusqlite::Connection,
+    id: &str,
+    title: &str,
+    content: &str,
+    now: i64,
+) -> Result<(), String> {
+    let changed = connection.execute(
+        "UPDATE notes SET title = ?1, content = ?2, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![title, content, now, id],
+    ).map_err(|error| format!("Could not save note {id}: {error}"))?;
+    if changed == 0 {
+        return Err("Note not found or inactive".to_string());
+    }
+    Ok(())
+}
+
+fn update_note_appearance_record(
+    connection: &rusqlite::Connection,
+    id: &str,
+    color_theme: &str,
+    opacity: f64,
+    font_size: i64,
+    now: i64,
+) -> Result<(), String> {
+    let changed = connection.execute(
+        "UPDATE notes SET color_theme = ?1, opacity = ?2, font_size = ?3, updated_at = ?4 WHERE id = ?5 AND deleted_at IS NULL AND archived_at IS NULL",
+        params![color_theme, opacity, font_size, now, id],
+    ).map_err(|error| format!("Could not update appearance for note {id}: {error}"))?;
+    if changed == 0 {
+        return Err("Note not found or inactive".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn update_note_appearance(
     db: State<'_, storage::DbState>,
@@ -354,12 +389,7 @@ fn update_note_appearance(
     if !(0.25..=1.0).contains(&opacity) { return Err("Opacity must be between 0.25 and 1.0".to_string()); }
     if !(10..=28).contains(&font_size) { return Err("Font size must be between 10 and 28".to_string()); }
     let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let changed = connection.execute(
-        "UPDATE notes SET color_theme = ?1, opacity = ?2, font_size = ?3, updated_at = ?4 WHERE id = ?5 AND deleted_at IS NULL",
-        params![color_theme, opacity, font_size, now_unix(), id],
-    ).map_err(|e| e.to_string())?;
-    if changed == 0 { return Err("Note not found".to_string()); }
-    Ok(())
+    update_note_appearance_record(&connection, &id, &color_theme, opacity, font_size, now_unix())
 }
 
 #[tauri::command]
@@ -370,14 +400,7 @@ fn save_note(
     content: String,
 ) -> Result<(), String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let changed = connection.execute(
-        "UPDATE notes SET title = ?1, content = ?2, updated_at = ?3 WHERE id = ?4 AND deleted_at IS NULL",
-        params![title, content, now_unix(), id],
-    ).map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err("Note not found".to_string());
-    }
-    Ok(())
+    save_note_record(&connection, &id, &title, &content, now_unix())
 }
 
 #[tauri::command]
@@ -2913,6 +2936,46 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
+}
+
+#[cfg(test)]
+mod archived_note_edit_tests {
+    use super::{save_note_record, update_note_appearance_record};
+    use crate::storage;
+    use std::path::Path;
+
+    #[test]
+    fn note_content_and_appearance_writes_reject_inactive_notes() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        for (id, deleted_at, archived_at) in [
+            ("active", None, None),
+            ("deleted", Some(10_i64), None),
+            ("archived", None, Some(10_i64)),
+        ] {
+            connection.execute(
+                "INSERT INTO notes (id, title, content, color_theme, opacity, font_size, created_at, updated_at, deleted_at, archived_at)
+                 VALUES (?1, 'Original title', 'Original body', 'cream', 0.94, 14, 1, 1, ?2, ?3)",
+                rusqlite::params![id, deleted_at, archived_at],
+            ).expect("note fixture should be inserted");
+        }
+
+        assert!(save_note_record(&connection, "active", "Updated", "New body", 20).is_ok());
+        assert!(update_note_appearance_record(&connection, "active", "mint", 0.8, 16, 21).is_ok());
+
+        for id in ["deleted", "archived", "missing"] {
+            assert!(save_note_record(&connection, id, "Should not save", "Should not save", 30).is_err());
+            assert!(update_note_appearance_record(&connection, id, "coral", 0.7, 18, 31).is_err());
+        }
+
+        let (title, content, theme, opacity, font_size, updated_at): (String, String, String, f64, i64, i64) =
+            connection.query_row(
+                "SELECT title, content, color_theme, opacity, font_size, updated_at FROM notes WHERE id = 'archived'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            ).expect("archived note should remain readable");
+        assert_eq!((title.as_str(), content.as_str(), theme.as_str()), ("Original title", "Original body", "cream"));
+        assert_eq!((opacity, font_size, updated_at), (0.94, 14, 1));
+    }
 }
 
 #[cfg(test)]
