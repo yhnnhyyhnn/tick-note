@@ -1477,21 +1477,22 @@ fn create_snooze_execution(
         return Err("Unsupported snooze interval".to_string());
     }
     let tx = connection.transaction().map_err(|e| e.to_string())?;
-    let (reminder_id, delivery_status, enabled, recurrence_rule, task_status, deleted_at): (String, String, bool, Option<String>, String, Option<i64>) =
+    let (reminder_id, delivery_status, enabled, recurrence_rule, task_status, deleted_at, archived_at): (String, String, bool, Option<String>, String, Option<i64>, Option<i64>) =
         tx.query_row(
-            "SELECT e.reminder_id, e.delivery_status, r.is_enabled, r.recurrence_rule, t.status, t.deleted_at
+            "SELECT e.reminder_id, e.delivery_status, r.is_enabled, r.recurrence_rule, t.status, t.deleted_at, t.archived_at
              FROM reminder_executions e
              JOIN reminders r ON r.id = e.reminder_id
              JOIN tasks t ON t.id = r.task_id
              WHERE e.id = ?1",
             params![source_execution_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
         ).map_err(|_| "Reminder occurrence not found".to_string())?;
     // One-shot reminders are automatically disabled after their sole occurrence fires.
     // Their delivered/pending occurrence may still be snoozed; disabled recurring
     // reminders represent an explicit pause and must remain ineligible.
     if (!enabled && recurrence_rule.is_some())
         || deleted_at.is_some()
+        || archived_at.is_some()
         || !["todo", "in_progress"].contains(&task_status.as_str())
     {
         return Err("Snooze is unavailable for paused reminders or inactive tasks".to_string());
@@ -3665,6 +3666,32 @@ mod reminder_snooze_tests {
         let paused = create_snooze_execution(&mut connection, "source-1", 5, 2_000)
             .expect_err("paused reminder cannot be snoozed");
         assert!(paused.contains("paused reminders"));
+    }
+
+    #[test]
+    fn snooze_is_rejected_for_archived_tasks_without_persisting_state() {
+        let mut connection = seeded_database();
+        connection.execute(
+            "UPDATE tasks SET archived_at = 1_500 WHERE id = 'task-1'",
+            [],
+        ).expect("task should be archived");
+
+        let error = create_snooze_execution(&mut connection, "source-1", 15, 2_000)
+            .expect_err("archived task cannot be snoozed");
+        assert!(error.contains("inactive tasks"));
+
+        let execution_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_executions",
+            [],
+            |row| row.get(0),
+        ).expect("execution count should be readable");
+        let snooze_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminder_snoozes",
+            [],
+            |row| row.get(0),
+        ).expect("snooze count should be readable");
+        assert_eq!(execution_count, 1, "rejected snooze must not create an execution");
+        assert_eq!(snooze_count, 0, "rejected snooze must not create snooze history");
     }
 
     #[test]
