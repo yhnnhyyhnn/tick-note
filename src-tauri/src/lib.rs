@@ -883,7 +883,7 @@ fn update_task_reminder_schedule(
 
     if let Some(due) = due_at {
         tx.execute(
-            "UPDATE reminders SET trigger_at = ?1, next_fire_at = CASE WHEN is_enabled = 1 THEN ?1 - COALESCE(lead_minutes, 0) * 60 ELSE next_fire_at END, updated_at = ?2 WHERE task_id = ?3",
+            "UPDATE reminders SET trigger_at = ?1, next_fire_at = ?1 - COALESCE(lead_minutes, 0) * 60, updated_at = ?2 WHERE task_id = ?3",
             params![due, now, task_id],
         ).map_err(|e| e.to_string())?;
     } else {
@@ -5838,7 +5838,7 @@ mod multiple_task_reminder_schedule_tests {
         };
         assert_eq!(schedules, vec![
             ("first".to_string(), 900, 300, true),
-            ("second".to_string(), 900, -1300, false),
+            ("second".to_string(), 900, -900, false),
         ]);
 
         let deliveries: Vec<(String, String, Option<i64>, String)> = {
@@ -5855,6 +5855,39 @@ mod multiple_task_reminder_schedule_tests {
         assert_eq!(deliveries, vec![
             ("first-execution".to_string(), "skipped".to_string(), None, "cancelled".to_string()),
             ("second-execution".to_string(), "skipped".to_string(), None, "cancelled".to_string()),
+        ]);
+    }
+
+    #[test]
+    fn clearing_then_setting_due_date_refreshes_paused_reminder_schedule_without_enabling_it() {
+        let mut connection = seeded_connection();
+        {
+            let tx = connection.transaction().unwrap();
+            update_task_reminder_schedule(&tx, "task", Some(500), None, "todo", 200).unwrap();
+            tx.commit().unwrap();
+        }
+        let disabled_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminders WHERE task_id = 'task' AND is_enabled = 0",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(disabled_count, 2, "clearing the due date disables all reminders");
+
+        {
+            let tx = connection.transaction().unwrap();
+            update_task_reminder_schedule(&tx, "task", None, Some(2000), "todo", 300).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let schedules: Vec<(String, i64, i64, bool)> = {
+            let mut statement = connection.prepare(
+                "SELECT id, trigger_at, next_fire_at, is_enabled FROM reminders WHERE task_id = 'task' ORDER BY id",
+            ).unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        assert_eq!(schedules, vec![
+            ("first".to_string(), 2000, 1400, false),
+            ("second".to_string(), 2000, 200, false),
         ]);
     }
 
