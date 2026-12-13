@@ -2684,6 +2684,14 @@ fn persist_note_window(window: &tauri::Window) -> Result<(), String> {
     )
 }
 
+fn retain_note_window_restore_intent(
+    connection: &rusqlite::Connection,
+    note_id: &str,
+) -> Result<(), String> {
+    persist_note_window_visible(connection, note_id)
+        .map_err(|error| format!("Failed to preserve note-window restore intent: {error}"))
+}
+
 fn list_visible_note_window_ids(connection: &rusqlite::Connection) -> Result<Vec<String>, String> {
     let mut statement = connection.prepare(
         "SELECT n.id FROM notes n JOIN note_windows w ON w.note_id = n.id WHERE n.deleted_at IS NULL AND n.archived_at IS NULL AND w.is_hidden = 0 ORDER BY n.created_at"
@@ -2721,8 +2729,20 @@ fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
     for note_id in note_ids {
         let state = app.state::<storage::DbState>();
         if let Err(error) = create_note_window(app.clone(), state, Some(note_id.clone())) {
+            // Preparation marks the window hidden before attempting native
+            // creation. Restore the prior visible preference on failure so a
+            // transient startup/backup-recovery error is retried next launch.
+            let retry_state = app.state::<storage::DbState>();
+            let retry_intent = match retry_state.0.lock() {
+                Ok(connection) => retain_note_window_restore_intent(&connection, &note_id),
+                Err(lock_error) => Err(format!("Failed to lock database to preserve retry intent: {lock_error}")),
+            };
+            let detail = match retry_intent {
+                Ok(()) => format!("{error}; visibility preference preserved for next startup retry"),
+                Err(retry_error) => format!("{error}; additionally, {retry_error}"),
+            };
             // One damaged/unavailable note must not prevent other visible notes from restoring.
-            failures.push((note_id, error));
+            failures.push((note_id, detail));
         }
     }
     if failures.is_empty() {
@@ -5159,7 +5179,7 @@ mod note_window_recovery_error_tests {
 
 #[cfg(test)]
 mod note_window_visibility_persistence_tests {
-    use super::persist_note_window_visible;
+    use super::{list_visible_note_window_ids, persist_note_window_visible, prepare_note_window_record, retain_note_window_restore_intent};
     use crate::storage;
     use rusqlite::Connection;
     use std::path::Path;
@@ -5196,6 +5216,32 @@ mod note_window_visibility_persistence_tests {
             |row| row.get(0),
         ).expect("updated visibility should be readable");
         assert!(!after);
+    }
+
+    #[test]
+    fn failed_startup_restore_preserves_visible_preference_for_next_launch() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('visibility-note', 'Visibility note', 1, 1)",
+            [],
+        ).expect("note should be inserted");
+        connection.execute(
+            "INSERT INTO note_windows (id, note_id, is_hidden, updated_at) VALUES ('visibility-window', 'visibility-note', 0, 1)",
+            [],
+        ).expect("visible window state should be inserted");
+
+        prepare_note_window_record(&mut connection, "visibility-note", 10)
+            .expect("restore preparation should hide the window before native recreation");
+        assert!(list_visible_note_window_ids(&connection).unwrap().is_empty());
+
+        retain_note_window_restore_intent(&connection, "visibility-note")
+            .expect("failed restore should preserve visibility preference");
+
+        assert_eq!(
+            list_visible_note_window_ids(&connection).unwrap(),
+            vec!["visibility-note".to_string()],
+            "next application launch must retry the failed visible window",
+        );
     }
 
     #[test]
