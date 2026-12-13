@@ -570,6 +570,14 @@ fn set_note_display_mode(
     Ok(())
 }
 
+const GET_TASK_QUERY: &str = "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL AND archived_at IS NULL";
+const LIST_NOTE_TASKS_QUERY: &str = "SELECT t.id, t.title, t.description, t.status, t.priority, t.category_id, t.due_at, t.completed_at, t.created_at, t.updated_at FROM tasks t JOIN note_tasks nt ON nt.task_id = t.id WHERE nt.note_id = ?1 AND t.deleted_at IS NULL AND t.archived_at IS NULL ORDER BY nt.sort_order, t.created_at";
+const LIST_REMINDERS_QUERY: &str = "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled,
+    (SELECT e.delivery_status FROM reminder_executions e WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
+    (SELECT s.attempt_count FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
+    (SELECT s.last_error FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1)
+ FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL AND t.archived_at IS NULL ORDER BY r.next_fire_at";
+
 #[derive(Serialize)]
 struct TaskRecord {
     id: String,
@@ -648,7 +656,7 @@ fn create_task(
 fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
     connection.query_row(
-        "SELECT id, title, description, status, priority, category_id, due_at, completed_at, created_at, updated_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+        GET_TASK_QUERY,
         params![id],
         |row| Ok(TaskRecord {
             id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
@@ -747,9 +755,8 @@ fn update_task_details(
 #[tauri::command]
 fn list_note_tasks(db: State<'_, storage::DbState>, note_id: String) -> Result<Vec<TaskRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let mut statement = connection.prepare(
-        "SELECT t.id, t.title, t.description, t.status, t.priority, t.category_id, t.due_at, t.completed_at, t.created_at, t.updated_at FROM tasks t JOIN note_tasks nt ON nt.task_id = t.id WHERE nt.note_id = ?1 AND t.deleted_at IS NULL ORDER BY nt.sort_order, t.created_at"
-    ).map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(LIST_NOTE_TASKS_QUERY)
+        .map_err(|e| e.to_string())?;
     let rows = statement.query_map(params![note_id], |row| Ok(TaskRecord {
         id: row.get(0)?, title: row.get(1)?, description: row.get(2)?,
         status: row.get(3)?, priority: row.get(4)?, category_id: row.get(5)?,
@@ -1373,13 +1380,8 @@ fn create_reminder(
 #[tauri::command]
 fn list_reminders(db: State<'_, storage::DbState>) -> Result<Vec<ReminderRecord>, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
-    let mut statement = connection.prepare(
-        "SELECT r.id, r.task_id, t.title, r.next_fire_at, r.trigger_at, r.lead_minutes, r.recurrence_rule, r.is_enabled,
-            (SELECT e.delivery_status FROM reminder_executions e WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
-            (SELECT s.attempt_count FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1),
-            (SELECT s.last_error FROM reminder_executions e JOIN reminder_delivery_state s ON s.execution_id = e.id WHERE e.reminder_id = r.id ORDER BY e.scheduled_at DESC LIMIT 1)
-         FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.deleted_at IS NULL ORDER BY r.next_fire_at"
-    ).map_err(|e| e.to_string())?;
+    let mut statement = connection.prepare(LIST_REMINDERS_QUERY)
+        .map_err(|e| e.to_string())?;
     let rows = statement.query_map([], |row| Ok(ReminderRecord {
         id: row.get(0)?, task_id: row.get(1)?, task_title: row.get(2)?,
         next_fire_at: row.get(3)?, trigger_at: row.get(4)?, lead_minutes: row.get(5)?, recurrence_rule: row.get(6)?, is_enabled: row.get(7)?,
@@ -2968,6 +2970,69 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
+}
+
+#[cfg(test)]
+mod archived_task_read_query_tests {
+    use super::{GET_TASK_QUERY, LIST_NOTE_TASKS_QUERY, LIST_REMINDERS_QUERY};
+    use crate::storage;
+    use rusqlite::params;
+    use std::path::Path;
+
+    #[test]
+    fn task_detail_note_checklist_and_reminder_queries_exclude_archived_tasks() {
+        let connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        connection.execute(
+            "INSERT INTO notes (id, title, created_at, updated_at) VALUES ('note', 'Note', 1, 1)",
+            [],
+        ).expect("note should be inserted");
+
+        for (id, deleted_at, archived_at) in [
+            ("active", None, None),
+            ("deleted", Some(10_i64), None),
+            ("archived", None, Some(10_i64)),
+        ] {
+            connection.execute(
+                "INSERT INTO tasks (id, title, created_at, updated_at, deleted_at, archived_at)
+                 VALUES (?1, ?1, 1, 1, ?2, ?3)",
+                params![id, deleted_at, archived_at],
+            ).expect("task should be inserted");
+            connection.execute(
+                "INSERT INTO note_tasks (note_id, task_id, sort_order) VALUES ('note', ?1, 0)",
+                params![id],
+            ).expect("note-task link should be inserted");
+            connection.execute(
+                "INSERT INTO reminders (id, task_id, kind, trigger_at, timezone, is_enabled, next_fire_at, created_at, updated_at)
+                 VALUES (?1, ?1, 'due_time', 100, 'local', 1, 100, 1, 1)",
+                params![id],
+            ).expect("reminder should be inserted");
+        }
+
+        let active_title: String = connection.query_row(
+            GET_TASK_QUERY, params!["active"], |row| row.get(1),
+        ).expect("active task should be returned");
+        assert_eq!(active_title, "active");
+        for id in ["deleted", "archived"] {
+            assert!(
+                connection.query_row(GET_TASK_QUERY, params![id], |row| row.get::<_, String>(0)).is_err(),
+                "{id} task must not be returned by single-task lookup"
+            );
+        }
+
+        let note_task_ids: Vec<String> = {
+            let mut statement = connection.prepare(LIST_NOTE_TASKS_QUERY).unwrap();
+            statement.query_map(params!["note"], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        assert_eq!(note_task_ids, vec!["active"]);
+
+        let reminder_ids: Vec<String> = {
+            let mut statement = connection.prepare(LIST_REMINDERS_QUERY).unwrap();
+            statement.query_map([], |row| row.get(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<String>>>().unwrap()
+        };
+        assert_eq!(reminder_ids, vec!["active"]);
+    }
 }
 
 #[cfg(test)]
