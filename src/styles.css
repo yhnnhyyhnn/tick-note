@@ -189,3 +189,12 @@
 .analytics-distribution-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:16px}
 .analytics-empty{padding:18px 0;text-align:center;color:#a0a7b3;font-size:12px}
 @media(max-width:760px){.analytics-distribution-grid{grid-template-columns:1fr}.analytics-filter-bar{align-items:flex-start}.analytics-custom-dates{width:100%}}
+
+
+.shortcut-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.shortcut-controls kbd{display:inline-flex;align-items:center;justify-content:center;min-width:132px;padding:8px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#f7f8fa;font:600 12px/1.2 sans-serif;color:#344054}
+.shortcut-setting-row{gap:16px}
+.shortcut-save-row{display:flex;justify-content:flex-end;margin-top:14px}
+.shortcut-error{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:#fff1f0;color:#b42318;font-size:13px}
+.shortcut-settings-card .panel-heading{align-items:center}
+.shortcut-controls button:disabled,.shortcut-save-row button:disabled{opacity:.55;cursor:not-allowed}

@@ -147,6 +147,16 @@ const editReminderLead = ref(0);
 const editReminderRecurrence = ref("none");
 const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
+type GlobalShortcutSettings = { openManager: string; newNote: string };
+const defaultGlobalShortcuts: GlobalShortcutSettings = {
+  openManager: "control+alt+KeyN",
+  newNote: "shift+control+alt+KeyN"
+};
+const globalShortcuts = ref<GlobalShortcutSettings>({...defaultGlobalShortcuts});
+const appliedGlobalShortcuts = ref<GlobalShortcutSettings>({...defaultGlobalShortcuts});
+const shortcutError = ref("");
+const shortcutSaving = ref(false);
+const recordingShortcut = ref<keyof GlobalShortcutSettings | null>(null);
 const backupStatus = ref("");
 const completed = computed(() => tasks.value.filter((task) => task.status === "completed").length);
 const todayTaskWindow = computed(() => {
@@ -587,6 +597,86 @@ async function loadDashboardStats() {
 async function loadSettings() {
   try { autostartEnabled.value = await invoke<boolean>("get_autostart_enabled"); }
   catch (error) { console.warn("Autostart settings are available in the Windows desktop runtime", error); }
+  try {
+    const loaded = await invoke<GlobalShortcutSettings>("get_global_shortcut_settings");
+    globalShortcuts.value = {...loaded};
+    appliedGlobalShortcuts.value = {...loaded};
+    shortcutError.value = "";
+  } catch (error) {
+    shortcutError.value = "读取全局快捷键失败：" + String(error);
+  }
+}
+function formatShortcut(value: string) {
+  return value.split("+").map((token) => {
+    const lower = token.toLowerCase();
+    if (lower === "control") return "Ctrl";
+    if (lower === "shift") return "Shift";
+    if (lower === "alt") return "Alt";
+    if (lower === "meta") return "Win";
+    if (/^key[a-z]$/i.test(token)) return token.slice(-1).toUpperCase();
+    if (/^digit[0-9]$/i.test(token)) return token.slice(-1);
+    if (/^numpad[0-9]$/i.test(token)) return "Num " + token.slice(-1);
+    if (/^f([1-9]|1[0-2])$/i.test(token)) return token.toUpperCase();
+    const names: Record<string,string> = {
+      arrowup:"↑", arrowdown:"↓", arrowleft:"←", arrowright:"→",
+      space:"Space", enter:"Enter", tab:"Tab", escape:"Esc",
+      backspace:"Backspace", delete:"Delete", home:"Home", end:"End",
+      pageup:"Page Up", pagedown:"Page Down"
+    };
+    return names[lower] ?? token;
+  }).join(" + ");
+}
+function beginShortcutCapture(action: keyof GlobalShortcutSettings) {
+  shortcutError.value = "";
+  recordingShortcut.value = action;
+}
+function handleShortcutCapture(event: KeyboardEvent) {
+  if (!recordingShortcut.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === "Escape") {
+    recordingShortcut.value = null;
+    return;
+  }
+  if (["Control","Alt","Shift","Meta"].includes(event.key)) return;
+  const modifiers: string[] = [];
+  if (event.ctrlKey) modifiers.push("Control");
+  if (event.altKey) modifiers.push("Alt");
+  if (event.shiftKey) modifiers.push("Shift");
+  if (event.metaKey) modifiers.push("Meta");
+  if (!modifiers.length) {
+    shortcutError.value = "请至少同时按下 Ctrl、Alt、Shift 或 Win 中的一个修饰键。";
+    return;
+  }
+  const keyCode = event.code;
+  if (!keyCode || keyCode === "Unidentified" || ["ControlLeft","ControlRight","AltLeft","AltRight","ShiftLeft","ShiftRight","MetaLeft","MetaRight"].includes(keyCode)) {
+    shortcutError.value = "无法识别这个按键，请重新录制。";
+    return;
+  }
+  globalShortcuts.value = {...globalShortcuts.value, [recordingShortcut.value]: [...modifiers, keyCode].join("+")};
+  recordingShortcut.value = null;
+  shortcutError.value = "";
+}
+async function saveGlobalShortcuts(next: GlobalShortcutSettings) {
+  if (next.openManager.toLowerCase() === next.newNote.toLowerCase()) {
+    shortcutError.value = "两个操作不能使用相同的快捷键。";
+    return;
+  }
+  shortcutSaving.value = true;
+  shortcutError.value = "";
+  try {
+    const saved = await invoke<GlobalShortcutSettings>("set_global_shortcut_settings", { settings: next });
+    globalShortcuts.value = {...saved};
+    appliedGlobalShortcuts.value = {...saved};
+  } catch (error) {
+    globalShortcuts.value = {...appliedGlobalShortcuts.value};
+    shortcutError.value = "快捷键未更改：" + String(error);
+  } finally {
+    shortcutSaving.value = false;
+  }
+}
+function resetGlobalShortcuts() {
+  void saveGlobalShortcuts({...defaultGlobalShortcuts});
 }
 async function toggleAutostart(enabled: boolean) {
   try {
@@ -756,6 +846,7 @@ function markEditing() {
 onMounted(async () => {
   document.body.dataset.surface = isNoteWindow ? "note" : isReminderWindow ? "reminder" : "manager";
   window.addEventListener("keydown", handleGlobalSearchKeydown);
+  window.addEventListener("keydown", handleShortcutCapture, true);
   if (isNoteWindow) window.addEventListener("blur", handleNoteWindowBlur);
   if (isReminderWindow) {
     try {
@@ -801,6 +892,7 @@ watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });
 onBeforeUnmount(() => {
   window.removeEventListener("blur", handleNoteWindowBlur);
   window.removeEventListener("keydown", handleGlobalSearchKeydown);
+  window.removeEventListener("keydown", handleShortcutCapture, true);
   if (saveTimer !== undefined) {
     window.clearTimeout(saveTimer);
     saveTimer = undefined;
@@ -1051,6 +1143,15 @@ onBeforeUnmount(() => {
           <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
           <div class="settings-layout">
             <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
+            <article class="panel settings-card shortcut-settings-card">
+              <div class="panel-heading"><div><h2>全局快捷键</h2><p>在其他应用中也可以使用；修改后立即生效。</p></div><button class="text-button" :disabled="shortcutSaving" @click="resetGlobalShortcuts">恢复默认</button></div>
+              <div class="setting-row shortcut-setting-row"><div><strong>打开管理中心</strong><small>显示 Tick Note 管理中心。</small></div><div class="shortcut-controls"><kbd>{{formatShortcut(globalShortcuts.openManager)}}</kbd><button class="secondary-button" :disabled="shortcutSaving" @click="beginShortcutCapture('openManager')">{{recordingShortcut==='openManager'?'请按下组合键…':'录制快捷键'}}</button></div></div>
+              <div class="setting-row shortcut-setting-row"><div><strong>新建便签</strong><small>立即创建一张新的桌面便签。</small></div><div class="shortcut-controls"><kbd>{{formatShortcut(globalShortcuts.newNote)}}</kbd><button class="secondary-button" :disabled="shortcutSaving" @click="beginShortcutCapture('newNote')">{{recordingShortcut==='newNote'?'请按下组合键…':'录制快捷键'}}</button></div></div>
+              <p v-if="recordingShortcut" class="settings-description">请按下至少包含一个修饰键的组合（例如 Ctrl + Alt + N）；按 Esc 取消录制。</p>
+              <p v-if="shortcutError" class="shortcut-error" role="alert">{{shortcutError}}</p>
+              <p class="settings-description">如果组合键已被其他程序占用，系统会拒绝注册，原有快捷键会尽可能恢复。托盘菜单始终可以作为备用入口。</p>
+              <div class="shortcut-save-row"><button class="primary-button" :disabled="shortcutSaving || !!recordingShortcut" @click="saveGlobalShortcuts({...globalShortcuts})">{{shortcutSaving?'正在应用…':'保存快捷键'}}</button></div>
+            </article>
             <article class="panel settings-card"><h2>分类管理</h2><form class="category-create-form" @submit.prevent="createCategory"><input v-model="newCategoryName" maxlength="60" placeholder="输入新分类名称…"/><button class="secondary-button" type="submit">添加分类</button></form><div v-for="category in categories" :key="category.id" class="category-manage-row"><span><i class="dot" :style="{background:category.color}"></i>{{category.name}}</span><button @click="deleteCategory(category.id)">删除</button></div></article>
             <article class="panel settings-card"><h2>标签管理</h2><form class="category-create-form" @submit.prevent="createTag"><input v-model="newTagName" maxlength="40" placeholder="输入新标签名称…"/><button class="secondary-button" type="submit">添加标签</button></form><div v-for="tag in tags" :key="tag.id" class="category-manage-row"><span><i class="dot" :style="{background:tag.color}"></i><template v-if="editingTagId===tag.id"><input v-model="editingTagName" class="tag-rename-input" maxlength="40" @keyup.enter="saveTagRename"/></template><template v-else>{{tag.name}}</template></span><div v-if="editingTagId===tag.id" class="tag-manage-actions"><button @click="saveTagRename">保存</button><button @click="editingTagId=''">取消</button></div><div v-else class="tag-manage-actions"><button @click="beginRenameTag(tag)">重命名</button><button @click="deleteTag(tag.id)">删除</button></div></div><p v-if="!tags.length" class="settings-description">还没有标签。创建标签后，可在任务或便签管理中关联多个标签。</p></article>
             <article class="panel settings-card"><h2>数据备份与恢复</h2><p class="settings-description">数据仅保存在本机。建议定期导出备份，并将备份文件保存到安全位置。</p><div class="backup-actions"><button class="primary-button" @click="exportBackup">导出数据库备份</button><button class="secondary-button" @click="importBackup">从备份恢复</button></div><div v-if="backupStatus" class="backup-status">{{backupStatus}}</div></article>
