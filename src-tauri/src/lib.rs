@@ -5954,6 +5954,8 @@ mod recurring_reminder_restore_tests {
             ("weekly", Some("weekly"), now - 30 * 86_400, 1),
             ("monthly", Some("monthly"), now - 120 * 86_400, 1),
             ("paused", Some("daily"), now - 10 * 86_400, 0),
+            ("paused-weekly", Some("weekly"), now - 30 * 86_400, 0),
+            ("paused-monthly", Some("monthly"), now - 120 * 86_400, 0),
             ("one-shot", None, now - 10 * 86_400, 1),
         ] {
             connection.execute(
@@ -5982,11 +5984,11 @@ mod recurring_reminder_restore_tests {
                     assert!(enabled, "{id} recurring reminder should remain enabled");
                     assert!(next_fire_at.unwrap() > now, "{id} should advance to a future occurrence");
                 }
-                "paused" => {
-                    assert!(!enabled, "manually paused recurring reminder should stay paused");
+                "paused" | "paused-weekly" | "paused-monthly" => {
+                    assert!(!enabled, "manually paused recurring reminder {id} should stay paused");
                     assert!(
                         next_fire_at.unwrap() > now,
-                        "paused recurring reminder should advance while remaining disabled"
+                        "paused recurring reminder {id} should advance while remaining disabled"
                     );
                 }
                 "one-shot" => assert!(!enabled, "expired one-shot reminder should be disabled"),
