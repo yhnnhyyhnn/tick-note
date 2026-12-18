@@ -2566,6 +2566,157 @@ fn handle_autostart_registry_read<T>(
     }
 }
 
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct GlobalShortcutSettings {
+    open_manager: String,
+    new_note: String,
+}
+
+impl Default for GlobalShortcutSettings {
+    fn default() -> Self {
+        Self {
+            open_manager: "Control+Alt+KeyN".to_string(),
+            new_note: "Control+Alt+Shift+KeyN".to_string(),
+        }
+    }
+}
+
+const GLOBAL_SHORTCUT_SETTINGS_KEY: &str = "global_shortcuts";
+
+fn parse_global_shortcut(value: &str) -> Result<tauri_plugin_global_shortcut::Shortcut, String> {
+    use std::str::FromStr;
+    let shortcut = tauri_plugin_global_shortcut::Shortcut::from_str(value.trim())
+        .map_err(|error| format!("快捷键格式无效：{error}"))?;
+    if shortcut.mods.is_empty() {
+        return Err("全局快捷键至少需要一个修饰键（Ctrl、Alt、Shift 或 Win）".to_string());
+    }
+    Ok(shortcut)
+}
+
+fn normalize_global_shortcut_settings(
+    settings: GlobalShortcutSettings,
+) -> Result<(GlobalShortcutSettings, tauri_plugin_global_shortcut::Shortcut, tauri_plugin_global_shortcut::Shortcut), String> {
+    let open_manager = parse_global_shortcut(&settings.open_manager)?;
+    let new_note = parse_global_shortcut(&settings.new_note)?;
+    if open_manager == new_note {
+        return Err("打开管理中心和新建便签不能使用相同的快捷键".to_string());
+    }
+    Ok((
+        GlobalShortcutSettings {
+            open_manager: open_manager.to_string(),
+            new_note: new_note.to_string(),
+        },
+        open_manager,
+        new_note,
+    ))
+}
+
+fn load_global_shortcut_settings(
+    connection: &rusqlite::Connection,
+) -> Result<GlobalShortcutSettings, String> {
+    let value: Option<String> = connection.query_row(
+        "SELECT value FROM app_settings WHERE key = ?1",
+        params![GLOBAL_SHORTCUT_SETTINGS_KEY],
+        |row| row.get(0),
+    ).optional().map_err(|error| format!("读取快捷键设置失败：{error}"))?;
+    match value {
+        Some(value) => serde_json::from_str(&value)
+            .map_err(|error| format!("快捷键设置数据损坏：{error}")),
+        None => Ok(GlobalShortcutSettings::default()),
+    }
+}
+
+fn save_global_shortcut_settings(
+    connection: &rusqlite::Connection,
+    settings: &GlobalShortcutSettings,
+) -> Result<(), String> {
+    let value = serde_json::to_string(settings)
+        .map_err(|error| format!("序列化快捷键设置失败：{error}"))?;
+    connection.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![GLOBAL_SHORTCUT_SETTINGS_KEY, value, now_unix()],
+    ).map_err(|error| format!("保存快捷键设置失败：{error}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_global_shortcut_settings(
+    db: State<'_, storage::DbState>,
+) -> Result<GlobalShortcutSettings, String> {
+    let connection = db.0.lock().map_err(|error| error.to_string())?;
+    load_global_shortcut_settings(&connection)
+}
+
+#[tauri::command]
+fn set_global_shortcut_settings(
+    app: AppHandle,
+    db: State<'_, storage::DbState>,
+    settings: GlobalShortcutSettings,
+) -> Result<GlobalShortcutSettings, String> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+
+    let (settings, new_manager, new_note) = normalize_global_shortcut_settings(settings)?;
+    let old_settings = {
+        let connection = db.0.lock().map_err(|error| error.to_string())?;
+        load_global_shortcut_settings(&connection)?
+    };
+    let old_manager = parse_global_shortcut(&old_settings.open_manager)?;
+    let old_note = parse_global_shortcut(&old_settings.new_note)?;
+    let shortcuts = app.global_shortcut();
+
+    shortcuts.unregister(old_manager)
+        .map_err(|error| format!("无法暂时注销旧的管理中心快捷键，设置未更改：{error}"))?;
+    if let Err(error) = shortcuts.unregister(old_note) {
+        let rollback = shortcuts.register(old_manager);
+        return Err(match rollback {
+            Ok(()) => format!("无法暂时注销旧的新建便签快捷键，已恢复原快捷键：{error}"),
+            Err(rollback_error) => format!("注销旧快捷键失败：{error}；恢复管理中心快捷键也失败：{rollback_error}"),
+        });
+    }
+
+    if let Err(error) = shortcuts.register(new_manager) {
+        let restore_manager = shortcuts.register(old_manager);
+        let restore_note = shortcuts.register(old_note);
+        return Err(format!(
+            "管理中心快捷键注册失败：{error}。旧快捷键恢复结果：管理中心={}，新建便签={}",
+            restore_manager.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+            restore_note.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+        ));
+    }
+
+    if let Err(error) = shortcuts.register(new_note) {
+        let _ = shortcuts.unregister(new_manager);
+        let restore_manager = shortcuts.register(old_manager);
+        let restore_note = shortcuts.register(old_note);
+        return Err(format!(
+            "新建便签快捷键注册失败：{error}。旧快捷键恢复结果：管理中心={}，新建便签={}",
+            restore_manager.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+            restore_note.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+        ));
+    }
+
+    let persist_result = {
+        let connection = db.0.lock().map_err(|error| error.to_string())?;
+        save_global_shortcut_settings(&connection, &settings)
+    };
+    if let Err(error) = persist_result {
+        let _ = shortcuts.unregister(new_manager);
+        let _ = shortcuts.unregister(new_note);
+        let restore_manager = shortcuts.register(old_manager);
+        let restore_note = shortcuts.register(old_note);
+        return Err(format!(
+            "{error}。已尝试恢复旧快捷键：管理中心={}，新建便签={}",
+            restore_manager.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+            restore_note.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+        ));
+    }
+
+    Ok(settings)
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn get_autostart_enabled() -> Result<bool, String> {
@@ -3028,32 +3179,75 @@ pub fn run() {
                 }
             })?;
 
-            use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
-            let manager_shortcut = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyN);
-            let new_note_shortcut = Shortcut::new(
-                Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT),
-                Code::KeyN,
-            );
+            use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+            let initial_shortcuts = {
+                let state = app.state::<storage::DbState>();
+                match state.0.lock() {
+                    Ok(connection) => load_global_shortcut_settings(&connection)
+                        .unwrap_or_else(|error| {
+                            log_app_diagnostic(app.handle(), "global-shortcut", &format!("Could not load saved shortcuts; using defaults: {error}"));
+                            GlobalShortcutSettings::default()
+                        }),
+                    Err(error) => {
+                        log_app_diagnostic(app.handle(), "global-shortcut", &format!("Could not lock settings database; using default shortcuts: {error}"));
+                        GlobalShortcutSettings::default()
+                    }
+                }
+            };
+            let (initial_settings, initial_manager, initial_note) =
+                normalize_global_shortcut_settings(initial_shortcuts).unwrap_or_else(|error| {
+                    log_app_diagnostic(app.handle(), "global-shortcut", &format!("Saved shortcuts are invalid; using defaults: {error}"));
+                    let defaults = GlobalShortcutSettings::default();
+                    let (settings, manager, note) = normalize_global_shortcut_settings(defaults.clone())
+                        .expect("built-in default shortcuts must be valid");
+                    (settings, manager, note)
+                });
+            let _ = initial_settings;
             app.handle().plugin(
                 tauri_plugin_global_shortcut::Builder::new()
                     .with_handler(move |app, shortcut, event| {
-                        if event.state() == ShortcutState::Pressed {
-                            if shortcut == &new_note_shortcut {
+                        if event.state() != ShortcutState::Pressed {
+                            return;
+                        }
+                        let action = {
+                            let state = app.state::<storage::DbState>();
+                            state.0.lock().ok().and_then(|connection| {
+                                load_global_shortcut_settings(&connection).ok()
+                            }).and_then(|settings| {
+                                let manager = parse_global_shortcut(&settings.open_manager).ok()?;
+                                let new_note = parse_global_shortcut(&settings.new_note).ok()?;
+                                if shortcut == &new_note {
+                                    Some("new-note")
+                                } else if shortcut == &manager {
+                                    Some("open-manager")
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        match action {
+                            Some("new-note") => {
                                 let state = app.state::<storage::DbState>();
                                 if let Err(error) = create_note_window(app.clone(), state, None) {
-                                    log_app_diagnostic(app, "global-shortcut", &format!("Ctrl+Alt+Shift+N could not create a note: {error}"));
-                                }
-                            } else if shortcut == &manager_shortcut {
-                                if let Err(error) = show_management_center(app.clone()) {
-                                    log_app_diagnostic(app, "global-shortcut", &format!("Ctrl+Alt+N could not open the management center: {error}"));
+                                    log_app_diagnostic(app, "global-shortcut", &format!("Could not create a note: {error}"));
                                 }
                             }
+                            Some("open-manager") => {
+                                if let Err(error) = show_management_center(app.clone()) {
+                                    log_app_diagnostic(app, "global-shortcut", &format!("Could not open the management center: {error}"));
+                                }
+                            }
+                            _ => {}
                         }
                     })
                     .build(),
             )?;
-            app.global_shortcut().register(manager_shortcut)?;
-            app.global_shortcut().register(new_note_shortcut)?;
+            if let Err(error) = app.global_shortcut().register(initial_manager) {
+                log_app_diagnostic(app.handle(), "global-shortcut", &format!("Could not register management-center shortcut {}: {error}", initial_manager));
+            }
+            if let Err(error) = app.global_shortcut().register(initial_note) {
+                log_app_diagnostic(app.handle(), "global-shortcut", &format!("Could not register new-note shortcut {}: {error}", initial_note));
+            }
 
             let open_item = MenuItem::with_id(app, "open", "打开管理中心", true, None::<&str>)?;
             let tasks_item = MenuItem::with_id(app, "tasks", "打开任务中心", true, None::<&str>)?;
@@ -3164,6 +3358,8 @@ pub fn run() {
             restore_database,
             get_autostart_enabled,
             set_autostart_enabled,
+            get_global_shortcut_settings,
+            set_global_shortcut_settings,
             set_current_window_pin,
             hide_current_window,
             show_management_center
@@ -3208,6 +3404,68 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Tick Note");
+}
+
+
+#[cfg(test)]
+mod global_shortcut_settings_tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    #[test]
+    fn defaults_are_valid_distinct_global_shortcuts() {
+        let (settings, manager, new_note) =
+            normalize_global_shortcut_settings(GlobalShortcutSettings::default())
+                .expect("built-in defaults should parse");
+        assert_eq!(settings.open_manager, "control+alt+KeyN");
+        assert_eq!(settings.new_note, "shift+control+alt+KeyN");
+        assert_ne!(manager, new_note);
+    }
+
+    #[test]
+    fn rejects_duplicate_shortcuts() {
+        let settings = GlobalShortcutSettings {
+            open_manager: "Control+Alt+KeyN".to_string(),
+            new_note: "Alt+Control+KeyN".to_string(),
+        };
+        let error = normalize_global_shortcut_settings(settings)
+            .expect_err("duplicate combinations must be rejected");
+        assert!(error.contains("不能使用相同"));
+    }
+
+    #[test]
+    fn rejects_shortcuts_without_a_modifier() {
+        let error = parse_global_shortcut("KeyN")
+            .expect_err("a bare key must not become a global shortcut");
+        assert!(error.contains("至少需要一个修饰键"));
+    }
+
+    #[test]
+    fn missing_persisted_settings_fall_back_to_defaults() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
+            .expect("settings table should initialize");
+        let settings = load_global_shortcut_settings(&connection)
+            .expect("legacy database without a settings row should use defaults");
+        assert_eq!(settings, GlobalShortcutSettings::default());
+    }
+
+    #[test]
+    fn persisted_shortcut_settings_round_trip() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
+            .expect("settings table should initialize");
+        let (settings, _, _) = normalize_global_shortcut_settings(GlobalShortcutSettings {
+            open_manager: "Control+Shift+KeyM".to_string(),
+            new_note: "Alt+Shift+KeyN".to_string(),
+        }).expect("custom shortcuts should parse");
+        save_global_shortcut_settings(&connection, &settings)
+            .expect("settings should save");
+        assert_eq!(
+            load_global_shortcut_settings(&connection).expect("settings should load"),
+            settings
+        );
+    }
 }
 
 #[cfg(test)]
