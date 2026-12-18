@@ -192,7 +192,7 @@
 
 
 .shortcut-controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.shortcut-controls kbd{display:inline-flex;align-items:center;justify-content:center;min-width:132px;padding:8px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#f7f8fa;font:600 12px/1.2 inherit;color:#344054}
+.shortcut-controls kbd{display:inline-flex;align-items:center;justify-content:center;min-width:132px;padding:8px 12px;border:1px solid #e5e7eb;border-radius:8px;background:#f7f8fa;font:600 12px/1.2 sans-serif;color:#344054}
 .shortcut-setting-row{gap:16px}
 .shortcut-save-row{display:flex;justify-content:flex-end;margin-top:14px}
 .shortcut-error{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:#fff1f0;color:#b42318;font-size:13px}
