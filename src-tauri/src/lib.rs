@@ -282,6 +282,23 @@ fn create_note_window(
     };
 
     if let Some(existing) = app.get_webview_window(&label) {
+        // A note can be reopened from the manager while it is still visible.
+        // Hide it first as well, otherwise the asynchronous refresh would race
+        // with an already-visible stale surface.
+        let was_visible = existing.is_visible().map_err(|error| {
+            format!("Could not determine visibility before refreshing note {id}: {error}")
+        })?;
+        if was_visible {
+            if let Err(hide_error) = existing.hide() {
+                let restore = persist_note_window_visible_state(&db, &id);
+                return Err(match restore {
+                    Ok(()) => format!("Could not hide note {id} before refreshing it: {hide_error}"),
+                    Err(restore_error) => format!(
+                        "Could not hide note {id} before refreshing it: {hide_error}; could not restore its visible preference: {restore_error}"
+                    ),
+                });
+            }
+        }
         // Event delivery is asynchronous. The Vue surface refreshes every field
         // from SQLite and calls show_current_note_window only after that refresh
         // succeeds, so stale in-memory content is never exposed during the race.
