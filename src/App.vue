@@ -683,9 +683,14 @@ async function persistAppearance() {
   try { await invoke("update_note_appearance", { id: noteId, colorTheme: noteTheme.value, opacity: noteOpacity.value, fontSize: noteFontSize.value }); }
   catch (error) { console.warn("Appearance settings are saved in the Tauri desktop runtime", error); }
 }
-async function loadNoteTasks() {
-  try { noteTasks.value = await invoke<TaskItem[]>("list_note_tasks", { noteId }); }
-  catch (error) { console.warn("Note checklist is available in the Tauri desktop runtime", error); }
+async function loadNoteTasks(): Promise<boolean> {
+  try {
+    noteTasks.value = await invoke<TaskItem[]>("list_note_tasks", { noteId });
+    return true;
+  } catch (error) {
+    console.warn("Unable to refresh note checklist from SQLite", error);
+    return false;
+  }
 }
 async function refreshNoteWindowFromDatabase() {
   if (!isNoteWindow) return;
@@ -709,7 +714,9 @@ async function refreshNoteWindowFromDatabase() {
     noteFontSize.value = record.font_size;
     pinned.value = windowState.always_on_top;
     compact.value = windowState.display_mode === "compact";
-    await loadNoteTasks();
+    if (!(await loadNoteTasks())) {
+      throw new Error("便签任务清单加载失败，请重试同步。");
+    }
     saved.value = true;
     refreshing.value = false;
   } catch (error) {
