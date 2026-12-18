@@ -282,20 +282,11 @@ fn create_note_window(
     };
 
     if let Some(existing) = app.get_webview_window(&label) {
-        // Hidden note webviews keep their Vue state alive. Refresh from SQLite before
-        // showing the existing surface so edits made elsewhere cannot remain stale.
+        // Event delivery is asynchronous. The Vue surface refreshes every field
+        // from SQLite and calls show_current_note_window only after that refresh
+        // succeeds, so stale in-memory content is never exposed during the race.
         if let Err(error) = existing.emit("refresh-note-window", ()) {
-            return Err(rollback_note_window_show(&existing, error.to_string()));
-        }
-        recover_existing_note_window_position(&existing, &app);
-        if let Err(error) = existing.show() {
-            return Err(rollback_note_window_show(&existing, error.to_string()));
-        }
-        if let Err(error) = persist_note_window_visible_state(&db, &id) {
-            return Err(rollback_note_window_show(&existing, error));
-        }
-        if let Err(error) = existing.set_focus() {
-            log_app_diagnostic(&app, "note-window", &format!("Note window {id} was shown but could not be focused: {error}"));
+            return Err(format!("Could not request note refresh before showing {id}: {error}"));
         }
         return Ok(label);
     }
@@ -2839,6 +2830,29 @@ fn hide_current_window(
     Ok(())
 }
 
+#[tauri::command]
+fn show_current_note_window(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    db: State<'_, storage::DbState>,
+) -> Result<(), String> {
+    let note_id = window.label().strip_prefix("note-")
+        .ok_or_else(|| "Only a desktop note window can be shown with this command".to_string())?;
+    recover_existing_note_window_position(&window, &app);
+    window.show().map_err(|error| format!("Could not show refreshed note window: {error}"))?;
+    if let Err(error) = persist_note_window_visible_state(&db, note_id) {
+        return Err(rollback_note_window_show(&window, error));
+    }
+    if let Err(error) = window.set_focus() {
+        log_app_diagnostic(
+            &app,
+            "note-window",
+            &format!("Note window {note_id} was shown but could not be focused: {error}"),
+        );
+    }
+    Ok(())
+}
+
 fn validate_note_window_geometry(
     x: f64,
     y: f64,
@@ -3044,45 +3058,15 @@ fn toggle_all_note_windows(app: &AppHandle) {
     }
 
     for window in windows {
-        // A hidden webview may have been edited through the management center.
-        // Never expose its stale in-memory content if refresh delivery fails.
-        if let Err(error) = require_note_window_refresh(
-            window.emit("refresh-note-window", ()).map_err(|error| error.to_string()),
-        ) {
+        // The frontend acknowledges only after its asynchronous SQLite refresh
+        // succeeds. It then invokes show_current_note_window, which owns the
+        // native show + persisted visibility transition.
+        if let Err(error) = window.emit("refresh-note-window", ()) {
             log_app_diagnostic(
                 app,
                 "tray-note-windows",
-                &format!("Refused to show {} because refresh failed: {error}", window.label()),
+                &format!("Refused to show {} because refresh could not be requested: {error}", window.label()),
             );
-            continue;
-        }
-        // The display layout may have changed while the app was running. Apply the
-        // same monitor-aware recovery used by the single-note reopen path.
-        recover_existing_note_window_position(&window, app);
-        if let Err(error) = window.show() {
-            log_app_diagnostic(app, "tray-note-windows", &format!("Failed to show {}: {error}", window.label()));
-            continue;
-        }
-
-        let Some(note_id) = window.label().strip_prefix("note-") else { continue; };
-        let persist_result = {
-            let state = app.state::<storage::DbState>();
-            let result = match state.0.lock() {
-                Ok(connection) => persist_note_window_visible(&connection, note_id),
-                Err(error) => Err(format!("Failed to lock database for note visibility: {error}")),
-            };
-            result
-        };
-        if let Err(persist_error) = persist_result {
-            // Keep native visibility aligned with the still-hidden database state.
-            match window.hide() {
-                Ok(()) => log_app_diagnostic(app, "tray-note-windows", &format!("{persist_error}; note window was returned to hidden state")),
-                Err(hide_error) => log_app_diagnostic(
-                    app,
-                    "tray-note-windows",
-                    &format!("{persist_error}; additionally failed to roll back native visibility: {hide_error}"),
-                ),
-            }
         }
     }
 }
@@ -3378,6 +3362,7 @@ pub fn run() {
             set_global_shortcut_settings,
             set_current_window_pin,
             hide_current_window,
+            show_current_note_window,
             show_management_center
         ])
         .on_window_event(|window, event| {
