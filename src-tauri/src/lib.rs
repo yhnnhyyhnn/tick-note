@@ -993,9 +993,7 @@ fn restore_task_reminder_schedules(
     };
 
     for (reminder_id, enabled, next_fire_at, recurrence_rule, trigger_at, lead_minutes) in reminders {
-        // A manually paused reminder stays paused, regardless of how much time
-        // elapsed while its parent task was in the recycle bin.
-        if !enabled || next_fire_at.map(|value| value > now).unwrap_or(false) {
+        if next_fire_at.map(|value| value > now).unwrap_or(false) {
             continue;
         }
 
@@ -1011,11 +1009,14 @@ fn restore_task_reminder_schedules(
         };
 
         if let Some(next_fire_at) = next_recurring_fire {
+            // Keep the schedule current even while manually paused. This lets
+            // the user resume it later without changing the task due date.
+            // The enabled flag is deliberately left untouched.
             tx.execute(
-                "UPDATE reminders SET next_fire_at = ?1, updated_at = ?2 WHERE id = ?3 AND is_enabled = 1",
+                "UPDATE reminders SET next_fire_at = ?1, updated_at = ?2 WHERE id = ?3",
                 params![next_fire_at, now, reminder_id],
             ).map_err(|error| error.to_string())?;
-        } else {
+        } else if enabled {
             // Expired one-shot reminders and recurring schedules without a
             // representable future occurrence remain disabled after restore.
             tx.execute(
@@ -5983,7 +5984,10 @@ mod recurring_reminder_restore_tests {
                 }
                 "paused" => {
                     assert!(!enabled, "manually paused recurring reminder should stay paused");
-                    assert_eq!(next_fire_at, Some(now - 10 * 86_400));
+                    assert!(
+                        next_fire_at.unwrap() > now,
+                        "paused recurring reminder should advance while remaining disabled"
+                    );
                 }
                 "one-shot" => assert!(!enabled, "expired one-shot reminder should be disabled"),
                 _ => unreachable!(),
