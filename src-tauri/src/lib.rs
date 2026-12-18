@@ -2114,10 +2114,9 @@ fn start_reminder_scheduler(app: AppHandle) {
         for notice in due_notices {
             use tauri_plugin_notification::NotificationExt;
             let state = app.state::<storage::DbState>();
-            // Keep the database lock from the final eligibility check through the
-            // native notification call. A concurrent completion/cancellation then
-            // happens either before this check (and suppresses the notice) or after
-            // the OS has accepted the notification.
+            // Keep the database lock from the final eligibility check through
+            // notification delivery and popup creation. A concurrent completion or
+            // cancellation then happens either before this check or after delivery.
             let _delivered = if let Ok(mut connection) = state.0.lock() {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
                     Ok(eligible) => Some(eligible),
