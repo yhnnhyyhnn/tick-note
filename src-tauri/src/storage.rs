@@ -110,7 +110,11 @@ mod tests {
         connection.execute(
             "INSERT INTO tasks (id, title, created_at, updated_at) VALUES ('legacy-task', 'Keep this task', 1, 1)",
             [],
-        ).expect("legacy row should be inserted");
+        ).expect("legacy task should be inserted");
+        connection.execute(
+            "INSERT INTO app_settings (key, value_json) VALUES ('legacy.preference', '{\"theme\":\"cream\"}')",
+            [],
+        ).expect("legacy setting should be inserted");
 
         migrate(&connection).expect("v1 database should migrate");
         migrate(&connection).expect("migration should be idempotent");
@@ -132,6 +136,12 @@ mod tests {
         assert_eq!(title, "Keep this task");
         assert_eq!(table_count, 1);
         assert_eq!(snooze_table_count, 1);
+        let migrated_setting: String = connection.query_row(
+            "SELECT value FROM app_settings WHERE key = 'legacy.preference'",
+            [],
+            |row| row.get(0),
+        ).expect("legacy app setting should be migrated");
+        assert_eq!(migrated_setting, "{\"theme\":\"cream\"}");
         let scale_factor_column_count: i64 = connection.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('note_windows') WHERE name = 'scale_factor'",
             [], |row| row.get(0),
@@ -425,7 +435,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             ).unwrap();
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert_eq!((x, y, monitor_id.as_deref()), (Some(-1200.0), Some(80.0), Some("DISPLAY2")));
         assert_eq!(scale_factor, 1.0, "legacy window positions receive a safe default scale");
     }
