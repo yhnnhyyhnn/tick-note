@@ -921,7 +921,27 @@ onMounted(async () => {
     } catch (error) {
       console.warn("Note refresh events are available in the Tauri desktop runtime", error);
     }
-    await refreshNoteWindowFromDatabase();
+    const refreshed = await refreshNoteWindowFromDatabase();
+    if (!refreshed) {
+      try {
+        await emit("note-window-refresh-failed", { note_id: noteId, message: refreshError.value });
+      } catch (error) {
+        console.warn("Unable to report initial note refresh failure to the manager", error);
+      }
+      return;
+    }
+    try {
+      await invoke("show_current_note_window");
+    } catch (error) {
+      refreshing.value = true;
+      refreshError.value = "便签显示失败：" + String(error);
+      try {
+        await emit("note-window-refresh-failed", { note_id: noteId, message: refreshError.value });
+      } catch (reportError) {
+        console.warn("Unable to report initial note show failure to the manager", reportError);
+      }
+      console.warn("Unable to show initially refreshed note window", error);
+    }
   }
 });
 watch(activeNav, (view) => { if (view === "notes") void loadNotes(); });

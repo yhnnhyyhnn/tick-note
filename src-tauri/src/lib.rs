@@ -339,13 +339,9 @@ fn create_note_window(
             );
         }
     }
-    if let Err(error) = window.show() {
-        return Err(rollback_note_window_show(&window, error.to_string()));
-    }
-    if let Err(error) = persist_note_window_visible_state(&db, &id) {
-        return Err(rollback_note_window_show(&window, error));
-    }
-
+    // Keep newly created note windows hidden until the Vue surface has
+    // loaded the latest SQLite-backed content and checklist. The frontend
+    // acknowledges a successful refresh through show_current_note_window.
     Ok(label)
 }
 
