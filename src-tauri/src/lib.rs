@@ -6570,6 +6570,28 @@ mod atomic_task_reminder_creation_tests {
     }
 
     #[test]
+    fn reminder_insert_failure_rolls_back_the_task() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        connection.execute_batch(
+            "CREATE TRIGGER reject_reminder BEFORE INSERT ON reminders
+             BEGIN SELECT RAISE(ABORT, 'forced reminder failure'); END;",
+        ).unwrap();
+
+        assert!(create_task_with_reminder_record(
+            &mut connection, "Atomic rollback", Some(2_000), 2, None, 0, None, 1_000,
+        ).is_err());
+        let task_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE title = 'Atomic rollback'", [], |row| row.get(0),
+        ).unwrap();
+        let event_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE title = 'Atomic rollback')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(task_count, 0);
+        assert_eq!(event_count, 0);
+    }
+
+    #[test]
     fn invalid_reminder_options_do_not_leave_a_partial_task() {
         let mut connection = storage::open(Path::new(":memory:")).unwrap();
         assert!(create_task_with_reminder_record(
