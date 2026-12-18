@@ -656,6 +656,60 @@ fn create_task(
     Ok(id)
 }
 
+
+fn create_task_with_reminder_record(
+    connection: &mut rusqlite::Connection, title: &str, due_at: Option<i64>,
+    priority: i64, category_id: Option<&str>, lead_minutes: i64,
+    recurrence_rule: Option<&str>, now: i64,
+) -> Result<String, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() { return Err("Task title cannot be empty".to_string()); }
+    if clean_title.chars().count() > 240 { return Err("Task title is too long".to_string()); }
+    if let Some(rule) = recurrence_rule {
+        if !["daily", "weekly", "monthly"].contains(&rule) {
+            return Err("Unsupported recurrence rule".to_string());
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let tx = connection.transaction().map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO tasks (id, title, description, status, priority, category_id, due_at, created_at, updated_at)
+         VALUES (?1, ?2, '', 'todo', ?3, ?4, ?5, ?6, ?6)",
+        params![id, clean_title, priority.clamp(1, 4), category_id, due_at, now],
+    ).map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json)
+         VALUES (?1, ?2, 'created', ?3, '{}')",
+        params![uuid::Uuid::new_v4().to_string(), id, now],
+    ).map_err(|error| error.to_string())?;
+    if let Some(due_at) = due_at {
+        let lead = lead_minutes.clamp(0, 10080);
+        let next_fire_at = due_at.saturating_sub(lead.saturating_mul(60));
+        tx.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', 1, ?7, ?8, ?8)",
+            params![uuid::Uuid::new_v4().to_string(), id,
+                if lead > 0 { "before_due" } else { "due_time" },
+                due_at, lead, recurrence_rule, next_fire_at, now],
+        ).map_err(|error| error.to_string())?;
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn create_task_with_reminder(
+    db: State<'_, storage::DbState>, title: String, due_at: Option<i64>,
+    priority: Option<i64>, category_id: Option<String>, lead_minutes: Option<i64>,
+    recurrence_rule: Option<String>,
+) -> Result<String, String> {
+    let mut connection = db.0.lock().map_err(|error| error.to_string())?;
+    create_task_with_reminder_record(
+        &mut connection, &title, due_at, priority.unwrap_or(2), category_id.as_deref(),
+        lead_minutes.unwrap_or(0), recurrence_rule.as_deref(), now_unix(),
+    )
+}
+
 #[tauri::command]
 fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
@@ -3334,6 +3388,7 @@ pub fn run() {
             get_note_window_state,
             set_note_display_mode,
             create_task,
+            create_task_with_reminder,
             get_task,
             list_note_tasks,
             list_categories,
