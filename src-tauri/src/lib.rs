@@ -3475,7 +3475,7 @@ mod global_shortcut_settings_tests {
         let connection = migrated_legacy_settings_connection();
         let settings = load_global_shortcut_settings(&connection)
             .expect("legacy database without a settings row should use defaults");
-        assert_eq!(settings, GlobalShortcutSettings::default());
+        assert_eq!(settings, normalize_global_shortcut_settings(GlobalShortcutSettings::default()).unwrap().0);
     }
 
     #[test]
