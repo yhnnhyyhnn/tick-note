@@ -2114,11 +2114,10 @@ fn start_reminder_scheduler(app: AppHandle) {
         for notice in due_notices {
             use tauri_plugin_notification::NotificationExt;
             let state = app.state::<storage::DbState>();
-            // Keep the database lock from the final eligibility check through the
-            // native notification call. A concurrent completion/cancellation then
-            // happens either before this check (and suppresses the notice) or after
-            // the OS has accepted the notification.
-            let (delivered, suppressed) = if let Ok(mut connection) = state.0.lock() {
+            // Keep the database lock from the final eligibility check through
+            // notification delivery and popup creation. A concurrent completion or
+            // cancellation then happens either before this check or after delivery.
+            let _delivered = if let Ok(mut connection) = state.0.lock() {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
                     Ok(eligible) => Some(eligible),
                     Err(error) => {
@@ -2143,7 +2142,7 @@ fn start_reminder_scheduler(app: AppHandle) {
                     }
                 };
                 match eligible {
-                    None => (false, false),
+                    None => false,
                     Some(false) => {
                         if let Err(error) = persist_inactive_reminder_suppression(
                             &mut connection,
@@ -2156,7 +2155,7 @@ fn start_reminder_scheduler(app: AppHandle) {
                                 &format!("Could not atomically suppress execution {}: {error}", notice.execution_id),
                             );
                         }
-                        (false, true)
+                        false
                     }
                     Some(true) => {
                         let delivered = app.notification().builder()
@@ -2189,12 +2188,26 @@ fn start_reminder_scheduler(app: AppHandle) {
                                 &format!("Could not atomically persist delivery result for execution {}: {persist_error}", notice.execution_id),
                             );
                         }
-                        (delivered, false)
+
+                        // Keep the database lock until the popup exists. Restore
+                        // takes the same lock before enumerating windows, so it
+                        // cannot miss a popup created by an in-flight delivery.
+                        if delivered && notice.attempt_count == 1 {
+                            if let Err(error) = app.emit("reminder-fired", notice.clone()) {
+                                log_app_diagnostic(
+                                    &app,
+                                    "reminder-ui-event",
+                                    &format!("Could not emit fired event for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
+                                );
+                            }
+                            show_reminder_popup(&app, &notice);
+                        }
+                        delivered
                     }
                 }
             } else {
                 log_app_diagnostic(&app, "reminder-scheduler", "Could not lock database for final reminder delivery check");
-                (false, true)
+                false
             };
             if let Err(error) = app.emit("reminder-delivery-status", notice.clone()) {
                 log_app_diagnostic(
@@ -2202,16 +2215,6 @@ fn start_reminder_scheduler(app: AppHandle) {
                     "reminder-ui-event",
                     &format!("Could not emit delivery status for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
                 );
-            }
-            if !suppressed && delivered && notice.attempt_count == 1 {
-                if let Err(error) = app.emit("reminder-fired", notice.clone()) {
-                    log_app_diagnostic(
-                        &app,
-                        "reminder-ui-event",
-                        &format!("Could not emit fired event for reminder {} execution {}: {error}", notice.reminder_id, notice.execution_id),
-                    );
-                }
-                show_reminder_popup(&app, &notice);
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(5));
@@ -2571,6 +2574,14 @@ fn ensure_note_windows_hidden(
 
 #[tauri::command]
 fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<BackupRestoreResult, String> {
+    let path = std::path::PathBuf::from(source_path);
+    if !path.is_file() { return Err("Backup file does not exist".to_string()); }
+    let safe_source = ensure_restore_source_is_not_live_database(&path, &db.1)?;
+    let source = rusqlite::Connection::open(&safe_source).map_err(|e| e.to_string())?;
+
+    // Serialize window enumeration with reminder delivery. The scheduler keeps
+    // this same database lock until it has created any popup for a delivered notice.
+    let mut destination = db.0.lock().map_err(|e| e.to_string())?;
     let windows = app.webview_windows();
     let note_windows: Vec<_> = windows.values()
         .filter(|window| window.label().starts_with("note-"))
@@ -2585,11 +2596,6 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
         note_windows.iter().map(|window| window.is_visible().map_err(|error| error.to_string()))
     )?;
 
-    let path = std::path::PathBuf::from(source_path);
-    if !path.is_file() { return Err("Backup file does not exist".to_string()); }
-    let safe_source = ensure_restore_source_is_not_live_database(&path, &db.1)?;
-    let source = rusqlite::Connection::open(&safe_source).map_err(|e| e.to_string())?;
-    let mut destination = db.0.lock().map_err(|e| e.to_string())?;
     restore_database_connection(&source, &mut destination)?;
     drop(destination);
 
