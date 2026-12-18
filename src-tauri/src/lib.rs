@@ -2041,7 +2041,7 @@ fn start_reminder_scheduler(app: AppHandle) {
             // the OS has accepted the notification.
             let (delivered, suppressed) = if let Ok(mut connection) = state.0.lock() {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
-                    Ok(eligible) => eligible,
+                    Ok(eligible) => Some(eligible),
                     Err(error) => {
                         log_app_diagnostic(
                             &app,
@@ -2060,54 +2060,58 @@ fn start_reminder_scheduler(app: AppHandle) {
                                 &format!("Could not finalize eligibility-check failure for execution {}: {persist_error}", notice.execution_id),
                             );
                         }
-                        (false, false)
+                        None
                     }
                 };
-                if !eligible {
-                    if let Err(error) = persist_inactive_reminder_suppression(
-                        &mut connection,
-                        &notice.execution_id,
-                        now_unix(),
-                    ) {
-                        log_app_diagnostic(
-                            &app,
-                            "reminder-scheduler",
-                            &format!("Could not atomically suppress execution {}: {error}", notice.execution_id),
-                        );
+                match eligible {
+                    None => (false, false),
+                    Some(false) => {
+                        if let Err(error) = persist_inactive_reminder_suppression(
+                            &mut connection,
+                            &notice.execution_id,
+                            now_unix(),
+                        ) {
+                            log_app_diagnostic(
+                                &app,
+                                "reminder-scheduler",
+                                &format!("Could not atomically suppress execution {}: {error}", notice.execution_id),
+                            );
+                        }
+                        (false, true)
                     }
-                    (false, true)
-                } else {
-                    let delivered = app.notification().builder()
-                        .title("Tick Note · 任务提醒")
-                        .body(notice.title.clone())
-                        .extra("task_id", notice.task_id.clone())
-                        .extra("execution_id", notice.execution_id.clone())
-                        .show()
-                        .is_ok();
-                    let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
-                    let error = if delivered { None } else { Some("notification_delivery_failed") };
-                    let snooze_status = if delivered {
-                        Some("delivered")
-                    } else if notice.attempt_count >= 3 {
-                        Some("failed")
-                    } else {
-                        None
-                    };
-                    if let Err(persist_error) = persist_reminder_delivery_result(
-                        &mut connection,
-                        &notice.execution_id,
-                        status,
-                        error,
-                        now_unix(),
-                        snooze_status,
-                    ) {
-                        log_app_diagnostic(
-                            &app,
-                            "reminder-scheduler",
-                            &format!("Could not atomically persist delivery result for execution {}: {persist_error}", notice.execution_id),
-                        );
+                    Some(true) => {
+                        let delivered = app.notification().builder()
+                            .title("Tick Note · 任务提醒")
+                            .body(notice.title.clone())
+                            .extra("task_id", notice.task_id.clone())
+                            .extra("execution_id", notice.execution_id.clone())
+                            .show()
+                            .is_ok();
+                        let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
+                        let error = if delivered { None } else { Some("notification_delivery_failed") };
+                        let snooze_status = if delivered {
+                            Some("delivered")
+                        } else if notice.attempt_count >= 3 {
+                            Some("failed")
+                        } else {
+                            None
+                        };
+                        if let Err(persist_error) = persist_reminder_delivery_result(
+                            &mut connection,
+                            &notice.execution_id,
+                            status,
+                            error,
+                            now_unix(),
+                            snooze_status,
+                        ) {
+                            log_app_diagnostic(
+                                &app,
+                                "reminder-scheduler",
+                                &format!("Could not atomically persist delivery result for execution {}: {persist_error}", notice.execution_id),
+                            );
+                        }
+                        (delivered, false)
                     }
-                    (delivered, false)
                 }
             } else {
                 log_app_diagnostic(&app, "reminder-scheduler", "Could not lock database for final reminder delivery check");
