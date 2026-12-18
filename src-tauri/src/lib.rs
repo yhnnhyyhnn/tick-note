@@ -3484,10 +3484,11 @@ mod global_shortcut_settings_tests {
         connection.execute_batch(
             "CREATE TABLE app_settings (
                 key TEXT PRIMARY KEY NOT NULL,
-                value_json TEXT NOT NULL
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
-            INSERT INTO app_settings (key, value_json)
-            VALUES ('legacy.preference', '{\"enabled\":true}');",
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('legacy.preference', '{\"enabled\":true}', 0);",
         ).expect("legacy settings should initialize");
 
         connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
