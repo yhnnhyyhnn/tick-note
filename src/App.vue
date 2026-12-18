@@ -401,12 +401,16 @@ async function closeReminder() {
   try { await invoke("close_current_window"); } catch (error) { console.error(error); }
 }
 async function openReminderTask() {
-  try { await invoke("open_task_from_reminder", { taskId: reminderTaskId }); await closeReminder(); }
-  catch (error) { console.error("Unable to open reminded task", error); }
+  try {
+    await invoke("open_task_from_reminder", { taskId: reminderTaskId, executionId: reminderExecutionId });
+    await closeReminder();
+  } catch (error) { reminderSnoozeError.value = String(error); }
 }
 async function completeReminderTask() {
-  try { await invoke("update_task_status", { id: reminderTaskId, status: "completed" }); await closeReminder(); }
-  catch (error) { console.error("Unable to complete reminded task", error); }
+  try {
+    await invoke("complete_task_from_reminder", { taskId: reminderTaskId, executionId: reminderExecutionId });
+    await closeReminder();
+  } catch (error) { reminderSnoozeError.value = String(error); }
 }
 async function snoozeReminder(delayMinutes: number) {
   try {

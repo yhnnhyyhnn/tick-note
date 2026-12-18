@@ -2231,21 +2231,81 @@ fn task_id_from_notification_extra(
         .map(str::to_owned)
 }
 
-fn task_can_receive_reminder_navigation(
+fn execution_id_from_notification_extra(
+    extra: &std::collections::HashMap<String, serde_json::Value>,
+) -> Option<String> {
+    extra
+        .get("execution_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|execution_id| !execution_id.is_empty())
+        .map(str::to_owned)
+}
+
+fn validate_reminder_execution_for_task(
     connection: &rusqlite::Connection,
     task_id: &str,
-) -> rusqlite::Result<bool> {
+    execution_id: &str,
+) -> Result<(), String> {
     let query = format!(
-        "SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1 AND {})",
-        reminder_task_eligibility_predicate("tasks"),
+        "SELECT EXISTS(
+            SELECT 1
+            FROM reminder_executions e
+            JOIN reminders r ON r.id = e.reminder_id
+            JOIN tasks t ON t.id = r.task_id
+            WHERE e.id = ?1 AND r.task_id = ?2
+              AND e.delivery_status IN ('pending', 'delivered')
+              AND {}
+        )",
+        reminder_task_eligibility_predicate("t"),
     );
-    connection.query_row(&query, params![task_id], |row| row.get(0))
+    let current: bool = connection
+        .query_row(&query, params![execution_id, task_id], |row| row.get(0))
+        .map_err(|error| format!("Could not validate reminder execution {execution_id}: {error}"))?;
+    if !current {
+        return Err("This reminder is no longer associated with an active task".to_string());
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn open_task_from_reminder(app: AppHandle, task_id: String) -> Result<(), String> {
+fn open_task_from_reminder(
+    app: AppHandle,
+    db: State<'_, storage::DbState>,
+    task_id: String,
+    execution_id: String,
+) -> Result<(), String> {
+    {
+        let connection = db.0.lock().map_err(|error| error.to_string())?;
+        validate_reminder_execution_for_task(&connection, &task_id, &execution_id)?;
+    }
     show_management_center(app.clone())?;
     app.emit("navigate-task", task_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn complete_task_from_reminder(
+    db: State<'_, storage::DbState>,
+    task_id: String,
+    execution_id: String,
+) -> Result<(), String> {
+    let now = now_unix();
+    let mut connection = db.0.lock().map_err(|error| error.to_string())?;
+    let tx = connection.transaction().map_err(|error| error.to_string())?;
+    validate_reminder_execution_for_task(&tx, &task_id, &execution_id)?;
+    update_task_status_record(&tx, &task_id, "completed", Some(now), now)?;
+    tx.execute(
+        "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json)
+         VALUES (?1, ?2, 'status_changed', ?3, ?4)",
+        params![
+            uuid::Uuid::new_v4().to_string(),
+            task_id,
+            now,
+            serde_json::json!({"status": "completed", "source": "reminder"}).to_string()
+        ],
+    ).map_err(|error| error.to_string())?;
+    deactivate_task_reminders(&tx, &task_id, now, "task_inactive")?;
+    tx.commit().map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -3233,36 +3293,20 @@ pub fn run() {
                 let Some(task_id) = task_id_from_notification_extra(notification.extra()) else {
                     return;
                 };
-                let state = notification_app.state::<storage::DbState>();
-                let task_is_available = match state.0.lock() {
-                    Ok(connection) => match task_can_receive_reminder_navigation(&connection, &task_id) {
-                        Ok(available) => available,
-                        Err(error) => {
-                            log_app_diagnostic(
-                                &notification_app,
-                                "notification-navigation",
-                                &format!("Could not check task {task_id} before notification navigation: {error}"),
-                            );
-                            false
-                        }
-                    },
-                    Err(error) => {
-                        log_app_diagnostic(
-                            &notification_app,
-                            "notification-navigation",
-                            &format!("Could not lock database before opening task {task_id}: {error}"),
-                        );
-                        false
-                    }
+                let Some(execution_id) = execution_id_from_notification_extra(notification.extra()) else {
+                    return;
                 };
-                if task_is_available {
-                    if let Err(error) = open_task_from_reminder(notification_app.clone(), task_id.clone()) {
-                        log_app_diagnostic(
-                            &notification_app,
-                            "notification-navigation",
-                            &format!("Could not open task {task_id} from notification: {error}"),
-                        );
-                    }
+                if let Err(error) = open_task_from_reminder(
+                    notification_app.clone(),
+                    notification_app.state::<storage::DbState>(),
+                    task_id.clone(),
+                    execution_id,
+                ) {
+                    log_app_diagnostic(
+                        &notification_app,
+                        "notification-navigation",
+                        &format!("Could not open task {task_id} from notification: {error}"),
+                    );
                 }
             })?;
 
@@ -3433,6 +3477,7 @@ pub fn run() {
             restore_task,
             permanently_delete_task,
             open_task_from_reminder,
+            complete_task_from_reminder,
             snooze_reminder_occurrence,
             close_current_window,
             get_dashboard_stats,
@@ -6645,5 +6690,87 @@ mod atomic_task_reminder_creation_tests {
         ).unwrap();
         assert_eq!(task_count, 0);
         assert_eq!(reminder_count, 0);
+    }
+}
+
+
+#[cfg(test)]
+mod reminder_popup_execution_validation_tests {
+    use super::validate_reminder_execution_for_task;
+    use crate::storage;
+    use rusqlite::Connection;
+    use std::path::Path;
+
+    fn seeded_connection() -> Connection {
+        let connection = storage::open(Path::new(":memory:"))
+            .expect("in-memory app database should initialize");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at)
+             VALUES ('task-a', 'Reminder task', 1, 1)",
+            [],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders
+             (id, task_id, kind, trigger_at, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-a', 'task-a', 'due_time', 100, 1, 100, 1, 1)",
+            [],
+        ).expect("reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions
+             (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-a', 'reminder-a', 'once', 100, 100, 'delivered')",
+            [],
+        ).expect("execution should be inserted");
+        connection
+    }
+
+    #[test]
+    fn matching_active_execution_is_accepted() {
+        let connection = seeded_connection();
+        assert!(validate_reminder_execution_for_task(&connection, "task-a", "execution-a").is_ok());
+    }
+
+    #[test]
+    fn mismatched_task_or_unknown_execution_is_rejected() {
+        let connection = seeded_connection();
+        assert!(validate_reminder_execution_for_task(&connection, "another-task", "execution-a").is_err());
+        assert!(validate_reminder_execution_for_task(&connection, "task-a", "missing-execution").is_err());
+    }
+
+    #[test]
+    fn skipped_execution_is_rejected() {
+        let connection = seeded_connection();
+        connection.execute(
+            "UPDATE reminder_executions SET delivery_status = 'skipped' WHERE id = 'execution-a'",
+            [],
+        ).expect("execution should be skipped");
+        assert!(validate_reminder_execution_for_task(&connection, "task-a", "execution-a").is_err());
+    }
+
+    #[test]
+    fn old_execution_cannot_target_recreated_task_with_same_id() {
+        let connection = seeded_connection();
+        connection.execute("DELETE FROM tasks WHERE id = 'task-a'", [])
+            .expect("old task should be removed");
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at)
+             VALUES ('task-a', 'Restored replacement task', 2, 2)",
+            [],
+        ).expect("replacement task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders
+             (id, task_id, kind, trigger_at, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('reminder-b', 'task-a', 'due_time', 200, 1, 200, 2, 2)",
+            [],
+        ).expect("replacement reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions
+             (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('execution-b', 'reminder-b', 'once', 200, 200, 'delivered')",
+            [],
+        ).expect("replacement execution should be inserted");
+
+        assert!(validate_reminder_execution_for_task(&connection, "task-a", "execution-a").is_err());
+        assert!(validate_reminder_execution_for_task(&connection, "task-a", "execution-b").is_ok());
     }
 }
