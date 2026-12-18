@@ -2663,38 +2663,48 @@ fn set_global_shortcut_settings(
         let connection = db.0.lock().map_err(|error| error.to_string())?;
         load_global_shortcut_settings(&connection)?
     };
-    let old_manager = parse_global_shortcut(&old_settings.open_manager)?;
-    let old_note = parse_global_shortcut(&old_settings.new_note)?;
+    let (_, old_manager, old_note) = normalize_global_shortcut_settings(old_settings)?;
     let shortcuts = app.global_shortcut();
+    let old_manager_was_registered = shortcuts.is_registered(old_manager);
+    let old_note_was_registered = shortcuts.is_registered(old_note);
 
-    shortcuts.unregister(old_manager)
-        .map_err(|error| format!("无法暂时注销旧的管理中心快捷键，设置未更改：{error}"))?;
-    if let Err(error) = shortcuts.unregister(old_note) {
-        let rollback = shortcuts.register(old_manager);
-        return Err(match rollback {
-            Ok(()) => format!("无法暂时注销旧的新建便签快捷键，已恢复原快捷键：{error}"),
-            Err(rollback_error) => format!("注销旧快捷键失败：{error}；恢复管理中心快捷键也失败：{rollback_error}"),
-        });
+    if old_manager_was_registered {
+        shortcuts.unregister(old_manager)
+            .map_err(|error| format!("无法暂时注销旧的管理中心快捷键，设置未更改：{error}"))?;
+    }
+    if old_note_was_registered {
+        if let Err(error) = shortcuts.unregister(old_note) {
+            let rollback = if old_manager_was_registered {
+                shortcuts.register(old_manager).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+            } else {
+                "原本未注册".to_string()
+            };
+            return Err(format!("无法暂时注销旧的新建便签快捷键：{error}；管理中心快捷键恢复结果：{rollback}"));
+        }
     }
 
     if let Err(error) = shortcuts.register(new_manager) {
-        let restore_manager = shortcuts.register(old_manager);
-        let restore_note = shortcuts.register(old_note);
+        let restore_manager = if old_manager_was_registered {
+            shortcuts.register(old_manager).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+        } else { "原本未注册".to_string() };
+        let restore_note = if old_note_was_registered {
+            shortcuts.register(old_note).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+        } else { "原本未注册".to_string() };
         return Err(format!(
-            "管理中心快捷键注册失败：{error}。旧快捷键恢复结果：管理中心={}，新建便签={}",
-            restore_manager.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
-            restore_note.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+            "管理中心快捷键注册失败：{error}。旧快捷键恢复结果：管理中心={restore_manager}，新建便签={restore_note}"
         ));
     }
 
     if let Err(error) = shortcuts.register(new_note) {
         let _ = shortcuts.unregister(new_manager);
-        let restore_manager = shortcuts.register(old_manager);
-        let restore_note = shortcuts.register(old_note);
+        let restore_manager = if old_manager_was_registered {
+            shortcuts.register(old_manager).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+        } else { "原本未注册".to_string() };
+        let restore_note = if old_note_was_registered {
+            shortcuts.register(old_note).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+        } else { "原本未注册".to_string() };
         return Err(format!(
-            "新建便签快捷键注册失败：{error}。旧快捷键恢复结果：管理中心={}，新建便签={}",
-            restore_manager.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
-            restore_note.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+            "新建便签快捷键注册失败：{error}。旧快捷键恢复结果：管理中心={restore_manager}，新建便签={restore_note}"
         ));
     }
 
@@ -2705,12 +2715,14 @@ fn set_global_shortcut_settings(
     if let Err(error) = persist_result {
         let _ = shortcuts.unregister(new_manager);
         let _ = shortcuts.unregister(new_note);
-        let restore_manager = shortcuts.register(old_manager);
-        let restore_note = shortcuts.register(old_note);
+        let restore_manager = if old_manager_was_registered {
+            shortcuts.register(old_manager).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+        } else { "原本未注册".to_string() };
+        let restore_note = if old_note_was_registered {
+            shortcuts.register(old_note).map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）"))
+        } else { "原本未注册".to_string() };
         return Err(format!(
-            "{error}。已尝试恢复旧快捷键：管理中心={}，新建便签={}",
-            restore_manager.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
-            restore_note.map(|_| "成功".to_string()).unwrap_or_else(|e| format!("失败（{e}）")),
+            "{error}。已尝试恢复旧快捷键：管理中心={restore_manager}，新建便签={restore_note}"
         ));
     }
 
