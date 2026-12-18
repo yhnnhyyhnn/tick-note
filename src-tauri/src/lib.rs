@@ -3475,7 +3475,7 @@ mod global_shortcut_settings_tests {
         let connection = migrated_legacy_settings_connection();
         let settings = load_global_shortcut_settings(&connection)
             .expect("legacy database without a settings row should use defaults");
-        assert_eq!(settings, GlobalShortcutSettings::default());
+        assert_eq!(settings, normalize_global_shortcut_settings(GlobalShortcutSettings::default()).unwrap().0);
     }
 
     #[test]
@@ -3484,10 +3484,11 @@ mod global_shortcut_settings_tests {
         connection.execute_batch(
             "CREATE TABLE app_settings (
                 key TEXT PRIMARY KEY NOT NULL,
-                value_json TEXT NOT NULL
+                value_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
-            INSERT INTO app_settings (key, value_json)
-            VALUES ('legacy.preference', '{\"enabled\":true}');",
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('legacy.preference', '{\"enabled\":true}', 0);",
         ).expect("legacy settings should initialize");
 
         connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
