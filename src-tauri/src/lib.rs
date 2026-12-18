@@ -656,6 +656,60 @@ fn create_task(
     Ok(id)
 }
 
+
+fn create_task_with_reminder_record(
+    connection: &mut rusqlite::Connection, title: &str, due_at: Option<i64>,
+    priority: i64, category_id: Option<&str>, lead_minutes: i64,
+    recurrence_rule: Option<&str>, now: i64,
+) -> Result<String, String> {
+    let clean_title = title.trim();
+    if clean_title.is_empty() { return Err("Task title cannot be empty".to_string()); }
+    if clean_title.chars().count() > 240 { return Err("Task title is too long".to_string()); }
+    if let Some(rule) = recurrence_rule {
+        if !["daily", "weekly", "monthly"].contains(&rule) {
+            return Err("Unsupported recurrence rule".to_string());
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let tx = connection.transaction().map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO tasks (id, title, description, status, priority, category_id, due_at, created_at, updated_at)
+         VALUES (?1, ?2, '', 'todo', ?3, ?4, ?5, ?6, ?6)",
+        params![id, clean_title, priority.clamp(1, 4), category_id, due_at, now],
+    ).map_err(|error| error.to_string())?;
+    tx.execute(
+        "INSERT INTO task_events (id, task_id, event_type, occurred_at, payload_json)
+         VALUES (?1, ?2, 'created', ?3, '{}')",
+        params![uuid::Uuid::new_v4().to_string(), id, now],
+    ).map_err(|error| error.to_string())?;
+    if let Some(due_at) = due_at {
+        let lead = lead_minutes.clamp(0, 10080);
+        let next_fire_at = due_at.saturating_sub(lead.saturating_mul(60));
+        tx.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'local', 1, ?7, ?8, ?8)",
+            params![uuid::Uuid::new_v4().to_string(), id,
+                if lead > 0 { "before_due" } else { "due_time" },
+                due_at, lead, recurrence_rule, next_fire_at, now],
+        ).map_err(|error| error.to_string())?;
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(id)
+}
+
+#[tauri::command]
+fn create_task_with_reminder(
+    db: State<'_, storage::DbState>, title: String, due_at: Option<i64>,
+    priority: Option<i64>, category_id: Option<String>, lead_minutes: Option<i64>,
+    recurrence_rule: Option<String>,
+) -> Result<String, String> {
+    let mut connection = db.0.lock().map_err(|error| error.to_string())?;
+    create_task_with_reminder_record(
+        &mut connection, &title, due_at, priority.unwrap_or(2), category_id.as_deref(),
+        lead_minutes.unwrap_or(0), recurrence_rule.as_deref(), now_unix(),
+    )
+}
+
 #[tauri::command]
 fn get_task(db: State<'_, storage::DbState>, id: String) -> Result<TaskRecord, String> {
     let connection = db.0.lock().map_err(|e| e.to_string())?;
@@ -3334,6 +3388,7 @@ pub fn run() {
             get_note_window_state,
             set_note_display_mode,
             create_task,
+            create_task_with_reminder,
             get_task,
             list_note_tasks,
             list_categories,
@@ -6469,5 +6524,87 @@ mod recurring_reminder_restore_tests {
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod atomic_task_reminder_creation_tests {
+    use super::create_task_with_reminder_record;
+    use crate::storage;
+    use std::path::Path;
+
+    #[test]
+    fn creates_task_and_reminder_together() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        let task_id = create_task_with_reminder_record(
+            &mut connection, "Plan release", Some(2_000), 2, None, 15, Some("weekly"), 1_000,
+        ).unwrap();
+        let task: (String, Option<i64>) = connection.query_row(
+            "SELECT title, due_at FROM tasks WHERE id = ?1", [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let reminder: (String, i64, Option<String>, Option<i64>, bool) = connection.query_row(
+            "SELECT task_id, lead_minutes, recurrence_rule, next_fire_at, is_enabled FROM reminders WHERE task_id = ?1",
+            [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(task, ("Plan release".to_string(), Some(2_000)));
+        assert_eq!(reminder, (task_id, 15, Some("weekly".to_string()), Some(1_100), true));
+    }
+
+    #[test]
+    fn creates_task_without_reminder_when_no_due_date_is_selected() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        let task_id = create_task_with_reminder_record(
+            &mut connection, "Capture idea", None, 2, None, 0, None, 1_000,
+        ).unwrap();
+        let task_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id = ?1", [&task_id], |row| row.get(0),
+        ).unwrap();
+        let reminder_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminders WHERE task_id = ?1", [&task_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(task_count, 1);
+        assert_eq!(reminder_count, 0);
+    }
+
+    #[test]
+    fn reminder_insert_failure_rolls_back_the_task() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        connection.execute_batch(
+            "CREATE TRIGGER reject_reminder BEFORE INSERT ON reminders
+             BEGIN SELECT RAISE(ABORT, 'forced reminder failure'); END;",
+        ).unwrap();
+
+        assert!(create_task_with_reminder_record(
+            &mut connection, "Atomic rollback", Some(2_000), 2, None, 0, None, 1_000,
+        ).is_err());
+        let task_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE title = 'Atomic rollback'", [], |row| row.get(0),
+        ).unwrap();
+        let event_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE title = 'Atomic rollback')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(task_count, 0);
+        assert_eq!(event_count, 0);
+    }
+
+    #[test]
+    fn invalid_reminder_options_do_not_leave_a_partial_task() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        assert!(create_task_with_reminder_record(
+            &mut connection, "Broken setup", Some(2_000), 2, None, 0, Some("yearly"), 1_000,
+        ).is_err());
+        let task_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE title = 'Broken setup'", [], |row| row.get(0),
+        ).unwrap();
+        let reminder_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.title = 'Broken setup'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(task_count, 0);
+        assert_eq!(reminder_count, 0);
     }
 }
