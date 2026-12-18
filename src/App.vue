@@ -37,6 +37,8 @@ const noteTextColor = computed(() => noteTheme.value === "dark" ? "#F1F3F5" : "#
 const title = ref("今天要完成的事情");
 const body = ref("把重要的事情写下来，让思路保持清晰。\n\n• 完成产品方案\n• 验证桌面窗口\n• 整理开发任务");
 const saved = ref(true);
+const refreshing = ref(isNoteWindow);
+const refreshError = ref("");
 const pinned = ref(true);
 const compact = ref(false);
 const activeNav = ref("overview");
@@ -438,9 +440,15 @@ async function hideCurrent() {
     window.alert("便签保存失败，暂未隐藏窗口。请检查后重试。");
     return;
   }
+  // Cover the surface before the native hide completes. The cover stays in
+  // place while hidden, so a subsequent native show cannot reveal stale Vue
+  // state before the asynchronous SQLite refresh event is handled.
+  refreshing.value = true;
+  refreshError.value = "";
   try {
     await invoke("hide_current_window");
   } catch (error) {
+    refreshing.value = false;
     window.alert(`便签隐藏失败，窗口仍保持显示。请检查后重试：${String(error)}`);
   }
 }
@@ -681,18 +689,19 @@ async function loadNoteTasks() {
 }
 async function refreshNoteWindowFromDatabase() {
   if (!isNoteWindow) return;
-  const flushed = await flushPendingNoteSave();
-  if (!flushed) {
-    console.warn("Skipped note refresh because pending edits could not be saved");
-    return;
-  }
+  refreshing.value = true;
+  refreshError.value = "";
   try {
+    const flushed = await flushPendingNoteSave();
+    if (!flushed) {
+      throw new Error("便签尚有未保存的修改，请检查后重试。");
+    }
     const [windowState, records] = await Promise.all([
       invoke<{always_on_top:boolean;display_mode:string}>("get_note_window_state", { id: noteId }),
       invoke<Array<{id:string;title:string;content:string;color_theme:string;opacity:number;font_size:number}>>("list_notes")
     ]);
     const record = records.find((item) => item.id === noteId);
-    if (!record) return;
+    if (!record) throw new Error("便签记录不存在，可能已被删除或移入回收站。");
     title.value = record.title;
     body.value = record.content;
     noteTheme.value = record.color_theme;
@@ -702,7 +711,9 @@ async function refreshNoteWindowFromDatabase() {
     compact.value = windowState.display_mode === "compact";
     await loadNoteTasks();
     saved.value = true;
+    refreshing.value = false;
   } catch (error) {
+    refreshError.value = String(error);
     console.warn("Unable to refresh note window from SQLite", error);
   }
 }
@@ -814,6 +825,11 @@ onBeforeUnmount(() => {
   <main v-if="isReminderWindow" class="reminder-popup"><div class="reminder-popup-card"><div class="reminder-popup-brand"><span>◷</span> TICK NOTE · REMINDER</div><h1>该处理这件事了</h1><p>{{reminderTaskTitle}}</p><div class="reminder-popup-snooze"><span>稍后提醒</span><button :disabled="!reminderExecutionId" @click="snoozeReminder(5)">5 分钟</button><button :disabled="!reminderExecutionId" @click="snoozeReminder(15)">15 分钟</button><button :disabled="!reminderExecutionId" @click="snoozeReminder(60)">1 小时</button><button :disabled="!reminderExecutionId" @click="snoozeReminder(1440)">明天</button></div><small v-if="reminderSnoozeError" class="reminder-delivery-error">{{reminderSnoozeError}}</small><div class="reminder-popup-actions"><button class="reminder-dismiss" @click="closeReminder">知道了</button><button class="reminder-complete" @click="completeReminderTask">标记完成</button><button class="primary-button" @click="openReminderTask">打开任务</button></div></div></main>
 
   <main v-else-if="isNoteWindow" class="note-shell" :class="{ compact, dark:noteTheme==='dark' }" :style="{backgroundColor:noteBackground,color:noteTextColor}">
+    <section v-if="refreshing" role="status" aria-live="polite" style="position:fixed;inset:0;z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;background:rgba(20,24,32,.92);color:#fff;text-align:center;">
+      <strong>{{refreshError ? "便签同步未完成" : "正在同步便签…"}}</strong>
+      <span v-if="refreshError" style="max-width:280px;font-size:12px;line-height:1.6;overflow-wrap:anywhere;">{{refreshError}}</span>
+      <button v-if="refreshError" type="button" style="padding:8px 16px;border:1px solid rgba(255,255,255,.35);border-radius:8px;background:rgba(255,255,255,.12);color:#fff;cursor:pointer;" @click="refreshNoteWindowFromDatabase">重试同步</button>
+    </section>
     <header class="note-toolbar" data-tauri-drag-region>
       <div class="brand-mark small"><span></span></div><span class="eyebrow">TICK NOTE</span><div class="theme-controls"><button v-for="theme in noteThemes" :key="theme.id" class="theme-swatch" :title="theme.label" :style="{background:theme.color}" :class="{selected:noteTheme===theme.id}" @click="setNoteTheme(theme.id)"></button></div><input v-model.number="noteOpacity" class="opacity-control" type="range" min="0.25" max="1" step="0.05" aria-label="便签透明度" @change="persistAppearance"/><div class="toolbar-spacer"></div>
       <button class="icon-button" title="切换置顶" @click="togglePin">{{ pinned ? "◆" : "◇" }}</button>
