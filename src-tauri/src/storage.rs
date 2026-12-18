@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 6;
+pub const CURRENT_SCHEMA_VERSION: i64 = 7;
 
 fn apply_migration(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
     connection.execute_batch("BEGIN IMMEDIATE;")?;
@@ -51,6 +51,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 6 {
         apply_migration(connection, include_str!("../migrations/0006_note_window_monitor_scale.sql"))?;
+        version = 6;
+    }
+    if version < 7 {
+        apply_migration(connection, include_str!("../migrations/0007_app_settings.sql"))?;
     }
     Ok(())
 }
@@ -138,6 +142,11 @@ mod tests {
             [], |row| row.get(0),
         ).expect("note tag table should be queryable");
         assert_eq!(note_tags_table_count, 1);
+        let settings_table_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_settings'",
+            [], |row| row.get(0),
+        ).expect("app settings table should be queryable");
+        assert_eq!(settings_table_count, 1);
     }
 
     #[test]
