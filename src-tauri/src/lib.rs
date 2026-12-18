@@ -2118,7 +2118,7 @@ fn start_reminder_scheduler(app: AppHandle) {
             // native notification call. A concurrent completion/cancellation then
             // happens either before this check (and suppresses the notice) or after
             // the OS has accepted the notification.
-            let delivered = if let Ok(mut connection) = state.0.lock() {
+            let _delivered = if let Ok(mut connection) = state.0.lock() {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
                     Ok(eligible) => Some(eligible),
                     Err(error) => {
