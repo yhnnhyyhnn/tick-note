@@ -3477,6 +3477,7 @@ pub fn run() {
             restore_task,
             permanently_delete_task,
             open_task_from_reminder,
+            complete_task_from_reminder,
             snooze_reminder_occurrence,
             close_current_window,
             get_dashboard_stats,
