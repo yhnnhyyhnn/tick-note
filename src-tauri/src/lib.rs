@@ -3198,7 +3198,7 @@ pub fn run() {
             use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
             let initial_shortcuts = {
                 let state = app.state::<storage::DbState>();
-                match state.0.lock() {
+                let settings = match state.0.lock() {
                     Ok(connection) => load_global_shortcut_settings(&connection)
                         .unwrap_or_else(|error| {
                             log_app_diagnostic(app.handle(), "global-shortcut", &format!("Could not load saved shortcuts; using defaults: {error}"));
@@ -3208,7 +3208,8 @@ pub fn run() {
                         log_app_diagnostic(app.handle(), "global-shortcut", &format!("Could not lock settings database; using default shortcuts: {error}"));
                         GlobalShortcutSettings::default()
                     }
-                }
+                };
+                settings
             };
             let (initial_settings, initial_manager, initial_note) =
                 normalize_global_shortcut_settings(initial_shortcuts).unwrap_or_else(|error| {
