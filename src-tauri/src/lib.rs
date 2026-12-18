@@ -3528,7 +3528,7 @@ mod reminder_task_eligibility_tests {
 #[cfg(test)]
 mod reminder_tests {
     use super::{next_recurrence_after, resolve_local_datetime};
-    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
+    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone, Timelike};
 
     #[test]
     fn daily_recurrence_moves_to_a_future_local_time() {
