@@ -112,7 +112,7 @@ mod tests {
             [],
         ).expect("legacy task should be inserted");
         connection.execute(
-            "INSERT INTO app_settings (key, value_json) VALUES ('legacy.preference', '{\"theme\":\"cream\"}')",
+            "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('legacy.preference', '{\"theme\":\"cream\"}', 1)",
             [],
         ).expect("legacy setting should be inserted");
 
