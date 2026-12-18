@@ -2935,6 +2935,31 @@ fn startup_initialization_error(
     std::io::Error::other(format!("{context}: {error}"))
 }
 
+fn is_background_launch(args: &[String]) -> bool {
+    args.iter().any(|argument| argument == "--background")
+}
+
+#[cfg(test)]
+mod startup_visibility_tests {
+    use super::is_background_launch;
+
+    #[test]
+    fn detects_background_launch_argument() {
+        let args = vec!["tick-note.exe".to_string(), "--background".to_string()];
+        assert!(is_background_launch(&args));
+    }
+
+    #[test]
+    fn normal_launch_does_not_match_background_argument_substrings() {
+        let args = vec![
+            "tick-note.exe".to_string(),
+            "--background=false".to_string(),
+            "--open".to_string(),
+        ];
+        assert!(!is_background_launch(&args));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -3085,11 +3110,10 @@ pub fn run() {
             if let Err(error) = restore_note_windows(app.handle()) {
                 log_app_diagnostic(app.handle(), "note-window-restore", &format!("Startup note-window restore failed: {error}"));
             }
-            if std::env::args().any(|arg| arg == "--background") {
-                if let Some(manager) = app.get_webview_window("manager") {
-                    if let Err(error) = manager.hide() {
-                        log_app_diagnostic(app.handle(), "startup", &format!("Could not hide management center for background launch: {error}"));
-                    }
+            let startup_args: Vec<String> = std::env::args().collect();
+            if !is_background_launch(&startup_args) {
+                if let Err(error) = show_management_center(app.handle().clone()) {
+                    log_app_diagnostic(app.handle(), "startup", &format!("Could not show management center after interactive startup: {error}"));
                 }
             }
             start_reminder_scheduler(app.handle().clone());
