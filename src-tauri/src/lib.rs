@@ -2948,12 +2948,6 @@ fn format_note_window_recovery_failures(failures: &[(String, String)]) -> String
         .join("; ")
 }
 
-fn require_note_window_refresh(refresh_result: Result<(), String>) -> Result<(), String> {
-    refresh_result.map_err(|error| {
-        format!("Failed to refresh hidden note before showing it: {error}")
-    })
-}
-
 fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
     let note_ids = {
         let state = app.state::<storage::DbState>();
@@ -6099,25 +6093,6 @@ mod startup_initialization_error_tests {
         );
     }
 }
-
-#[cfg(test)]
-mod note_window_refresh_tests {
-    use super::require_note_window_refresh;
-
-    #[test]
-    fn refreshed_hidden_note_can_be_shown() {
-        assert!(require_note_window_refresh(Ok(())).is_ok());
-    }
-
-    #[test]
-    fn stale_hidden_note_is_not_allowed_to_be_shown_when_refresh_fails() {
-        let error = require_note_window_refresh(Err("webview event channel closed".to_string()))
-            .expect_err("refresh failure must prevent showing stale note content");
-        assert!(error.contains("Failed to refresh hidden note before showing it"));
-        assert!(error.contains("webview event channel closed"));
-    }
-}
-
 
 #[cfg(test)]
 mod reminder_delivery_result_transaction_tests {
