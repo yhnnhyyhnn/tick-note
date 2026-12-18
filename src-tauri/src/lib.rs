@@ -2621,10 +2621,14 @@ fn load_global_shortcut_settings(
         params![GLOBAL_SHORTCUT_SETTINGS_KEY],
         |row| row.get(0),
     ).optional().map_err(|error| format!("读取快捷键设置失败：{error}"))?;
-    match value {
-        Some(value) => serde_json::from_str(&value)
-            .map_err(|error| format!("快捷键设置数据损坏：{error}")),
-        None => Ok(GlobalShortcutSettings::default()),
+    let settings = match value {
+        Some(value) => serde_json::from_str::<GlobalShortcutSettings>(&value)
+            .unwrap_or_else(|_| GlobalShortcutSettings::default()),
+        None => GlobalShortcutSettings::default(),
+    };
+    match normalize_global_shortcut_settings(settings.clone()) {
+        Ok((normalized, _, _)) => Ok(normalized),
+        Err(_) => Ok(GlobalShortcutSettings::default()),
     }
 }
 
@@ -3223,19 +3227,18 @@ pub fn run() {
                         }
                         let action = {
                             let state = app.state::<storage::DbState>();
-                            state.0.lock().ok().and_then(|connection| {
-                                load_global_shortcut_settings(&connection).ok()
-                            }).and_then(|settings| {
-                                let manager = parse_global_shortcut(&settings.open_manager).ok()?;
-                                let new_note = parse_global_shortcut(&settings.new_note).ok()?;
-                                if shortcut == &new_note {
-                                    Some("new-note")
-                                } else if shortcut == &manager {
-                                    Some("open-manager")
-                                } else {
-                                    None
-                                }
-                            })
+                            let settings = state.0.lock().ok()
+                                .and_then(|connection| load_global_shortcut_settings(&connection).ok())
+                                .unwrap_or_default();
+                            let manager = parse_global_shortcut(&settings.open_manager).ok();
+                            let new_note = parse_global_shortcut(&settings.new_note).ok();
+                            if new_note.as_ref() == Some(shortcut) {
+                                Some("new-note")
+                            } else if manager.as_ref() == Some(shortcut) {
+                                Some("open-manager")
+                            } else {
+                                None
+                            }
                         };
                         match action {
                             Some("new-note") => {
@@ -3460,6 +3463,21 @@ mod global_shortcut_settings_tests {
         let settings = load_global_shortcut_settings(&connection)
             .expect("legacy database without a settings row should use defaults");
         assert_eq!(settings, GlobalShortcutSettings::default());
+    }
+
+    #[test]
+    fn malformed_persisted_settings_fall_back_to_defaults() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
+            .expect("settings table should initialize");
+        connection.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, 1)",
+            params![GLOBAL_SHORTCUT_SETTINGS_KEY, "{not-json"],
+        ).expect("malformed setting should be inserted");
+        assert_eq!(
+            load_global_shortcut_settings(&connection).expect("fallback should load"),
+            GlobalShortcutSettings::default()
+        );
     }
 
     #[test]
