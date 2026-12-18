@@ -2275,10 +2275,12 @@ fn open_task_from_reminder(
     task_id: String,
     execution_id: String,
 ) -> Result<(), String> {
-    {
-        let connection = db.0.lock().map_err(|error| error.to_string())?;
-        validate_reminder_execution_for_task(&connection, &task_id, &execution_id)?;
-    }
+    // Keep the database lock until navigation has been emitted. Backup restore
+    // uses the same lock while replacing the database and invalidating old
+    // reminder popups; releasing it after validation would allow a restore to
+    // replace the execution before this stale popup navigates to a reused task ID.
+    let connection = db.0.lock().map_err(|error| error.to_string())?;
+    validate_reminder_execution_for_task(&connection, &task_id, &execution_id)?;
     show_management_center(app.clone())?;
     app.emit("navigate-task", task_id).map_err(|e| e.to_string())
 }
