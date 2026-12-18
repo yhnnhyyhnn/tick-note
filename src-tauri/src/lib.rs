@@ -1808,6 +1808,23 @@ fn persist_reminder_delivery_result(
     })
 }
 
+fn persist_reminder_eligibility_check_failure(
+    connection: &mut rusqlite::Connection,
+    execution_id: &str,
+    attempt_count: i64,
+    now: i64,
+) -> Result<(), String> {
+    let terminal = attempt_count >= 3;
+    persist_reminder_delivery_result(
+        connection,
+        execution_id,
+        if terminal { "failed" } else { "pending" },
+        Some("eligibility_check_failed"),
+        now,
+        if terminal { Some("failed") } else { None },
+    )
+}
+
 fn reminder_notice_is_eligible(
     connection: &rusqlite::Connection,
     task_id: &str,
@@ -2024,61 +2041,77 @@ fn start_reminder_scheduler(app: AppHandle) {
             // the OS has accepted the notification.
             let (delivered, suppressed) = if let Ok(mut connection) = state.0.lock() {
                 let eligible = match reminder_notice_is_eligible(&connection, &notice.task_id, &notice.execution_id) {
-                    Ok(eligible) => eligible,
+                    Ok(eligible) => Some(eligible),
                     Err(error) => {
                         log_app_diagnostic(
                             &app,
                             "reminder-scheduler",
                             &format!("Could not recheck eligibility for execution {}: {error}", notice.execution_id),
                         );
-                        continue;
+                        if let Err(persist_error) = persist_reminder_eligibility_check_failure(
+                            &mut connection,
+                            &notice.execution_id,
+                            notice.attempt_count,
+                            now_unix(),
+                        ) {
+                            log_app_diagnostic(
+                                &app,
+                                "reminder-scheduler",
+                                &format!("Could not finalize eligibility-check failure for execution {}: {persist_error}", notice.execution_id),
+                            );
+                        }
+                        None
                     }
                 };
-                if !eligible {
-                    if let Err(error) = persist_inactive_reminder_suppression(
-                        &mut connection,
-                        &notice.execution_id,
-                        now_unix(),
-                    ) {
-                        log_app_diagnostic(
-                            &app,
-                            "reminder-scheduler",
-                            &format!("Could not atomically suppress execution {}: {error}", notice.execution_id),
-                        );
+                match eligible {
+                    None => (false, false),
+                    Some(false) => {
+                        if let Err(error) = persist_inactive_reminder_suppression(
+                            &mut connection,
+                            &notice.execution_id,
+                            now_unix(),
+                        ) {
+                            log_app_diagnostic(
+                                &app,
+                                "reminder-scheduler",
+                                &format!("Could not atomically suppress execution {}: {error}", notice.execution_id),
+                            );
+                        }
+                        (false, true)
                     }
-                    (false, true)
-                } else {
-                    let delivered = app.notification().builder()
-                        .title("Tick Note · 任务提醒")
-                        .body(notice.title.clone())
-                        .extra("task_id", notice.task_id.clone())
-                        .extra("execution_id", notice.execution_id.clone())
-                        .show()
-                        .is_ok();
-                    let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
-                    let error = if delivered { None } else { Some("notification_delivery_failed") };
-                    let snooze_status = if delivered {
-                        Some("delivered")
-                    } else if notice.attempt_count >= 3 {
-                        Some("failed")
-                    } else {
-                        None
-                    };
-                    if let Err(persist_error) = persist_reminder_delivery_result(
-                        &mut connection,
-                        &notice.execution_id,
-                        status,
-                        error,
-                        now_unix(),
-                        snooze_status,
-                    ) {
-                        log_app_diagnostic(
-                            &app,
-                            "reminder-scheduler",
-                            &format!("Could not atomically persist delivery result for execution {}: {persist_error}", notice.execution_id),
-                        );
+                    Some(true) => {
+                        let delivered = app.notification().builder()
+                            .title("Tick Note · 任务提醒")
+                            .body(notice.title.clone())
+                            .extra("task_id", notice.task_id.clone())
+                            .extra("execution_id", notice.execution_id.clone())
+                            .show()
+                            .is_ok();
+                        let status = if delivered { "delivered" } else if notice.attempt_count >= 3 { "failed" } else { "pending" };
+                        let error = if delivered { None } else { Some("notification_delivery_failed") };
+                        let snooze_status = if delivered {
+                            Some("delivered")
+                        } else if notice.attempt_count >= 3 {
+                            Some("failed")
+                        } else {
+                            None
+                        };
+                        if let Err(persist_error) = persist_reminder_delivery_result(
+                            &mut connection,
+                            &notice.execution_id,
+                            status,
+                            error,
+                            now_unix(),
+                            snooze_status,
+                        ) {
+                            log_app_diagnostic(
+                                &app,
+                                "reminder-scheduler",
+                                &format!("Could not atomically persist delivery result for execution {}: {persist_error}", notice.execution_id),
+                            );
+                        }
+                        (delivered, false)
                     }
-                    (delivered, false)
                 }
             } else {
                 log_app_diagnostic(&app, "reminder-scheduler", "Could not lock database for final reminder delivery check");
@@ -3549,7 +3582,7 @@ mod reminder_tests {
 
 #[cfg(test)]
 mod reminder_retry_tests {
-    use super::{next_reminder_retry_at, reminder_retry_delay_seconds};
+    use super::{next_reminder_retry_at, persist_reminder_eligibility_check_failure, reminder_retry_delay_seconds};
     use crate::storage;
     use rusqlite::params;
     use std::path::Path;
@@ -3596,6 +3629,79 @@ mod reminder_retry_tests {
         assert_eq!(first, 1);
         assert_eq!(duplicate, 0);
         assert_eq!(count, 1);
+    }
+
+    fn add_pending_delivery(
+        connection: &rusqlite::Connection,
+        execution_id: &str,
+        attempt_count: i64,
+        next_attempt_at: Option<i64>,
+    ) {
+        connection.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES (?1, 'Task', 1, 1)",
+            params![format!("task-{execution_id}")],
+        ).expect("task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES (?1, ?2, 'due_time', 100, 0, 'local', 1, 100, 1, 1)",
+            params![format!("reminder-{execution_id}"), format!("task-{execution_id}")],
+        ).expect("reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES (?1, ?2, '100', 100, 100, 'pending')",
+            params![execution_id, format!("reminder-{execution_id}")],
+        ).expect("execution should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_delivery_state (execution_id, attempt_count, next_attempt_at, updated_at)
+             VALUES (?1, ?2, ?3, 100)",
+            params![execution_id, attempt_count, next_attempt_at],
+        ).expect("delivery state should be inserted");
+    }
+
+    #[test]
+    fn eligibility_check_error_keeps_pending_execution_retryable_before_final_attempt() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_pending_delivery(&connection, "execution-1", 1, Some(205));
+
+        persist_reminder_eligibility_check_failure(&mut connection, "execution-1", 1, 200)
+            .expect("eligibility failure should be persisted");
+
+        let (status, error_code): (String, Option<String>) = connection.query_row(
+            "SELECT delivery_status, error_code FROM reminder_executions WHERE id = 'execution-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("execution state should be readable");
+        let (attempts, next_attempt, last_error): (i64, Option<i64>, Option<String>) = connection.query_row(
+            "SELECT attempt_count, next_attempt_at, last_error FROM reminder_delivery_state WHERE execution_id = 'execution-1'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).expect("delivery state should be readable");
+
+        assert_eq!(status, "pending");
+        assert_eq!(error_code.as_deref(), Some("eligibility_check_failed"));
+        assert_eq!((attempts, next_attempt), (1, Some(205)));
+        assert_eq!(last_error.as_deref(), Some("eligibility_check_failed"));
+    }
+
+    #[test]
+    fn eligibility_check_error_marks_final_attempt_failed_instead_of_leaving_it_pending() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_pending_delivery(&connection, "execution-3", 3, None);
+
+        persist_reminder_eligibility_check_failure(&mut connection, "execution-3", 3, 300)
+            .expect("terminal eligibility failure should be persisted");
+
+        let (status, error_code): (String, Option<String>) = connection.query_row(
+            "SELECT delivery_status, error_code FROM reminder_executions WHERE id = 'execution-3'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("execution state should be readable");
+        let (attempts, next_attempt, last_error): (i64, Option<i64>, Option<String>) = connection.query_row(
+            "SELECT attempt_count, next_attempt_at, last_error FROM reminder_delivery_state WHERE execution_id = 'execution-3'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).expect("delivery state should be readable");
+
+        assert_eq!(status, "failed");
+        assert_eq!(error_code.as_deref(), Some("eligibility_check_failed"));
+        assert_eq!((attempts, next_attempt), (3, None));
+        assert_eq!(last_error.as_deref(), Some("eligibility_check_failed"));
     }
 
     #[test]
