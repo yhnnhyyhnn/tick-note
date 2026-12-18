@@ -6,7 +6,23 @@ pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 6;
 
+fn apply_migration(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
+    connection.execute_batch("BEGIN IMMEDIATE;")?;
+    if let Err(error) = connection.execute_batch(sql) {
+        let _ = connection.execute_batch("ROLLBACK;");
+        return Err(error);
+    }
+    if let Err(error) = connection.execute_batch("COMMIT;") {
+        let _ = connection.execute_batch("ROLLBACK;");
+        return Err(error);
+    }
+    Ok(())
+}
+
 pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
+    // SQLite ignores attempts to change foreign_keys while a transaction is
+    // active, so enable enforcement before applying transactional migrations.
+    connection.pragma_update(None, "foreign_keys", "ON")?;
     let mut version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version > CURRENT_SCHEMA_VERSION {
         return Err(rusqlite::Error::InvalidParameterName(format!(
@@ -14,27 +30,27 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
         )));
     }
     if version < 1 {
-        connection.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
+        apply_migration(connection, include_str!("../migrations/0001_initial.sql"))?;
         version = 1;
     }
     if version < 2 {
-        connection.execute_batch(include_str!("../migrations/0002_reminder_delivery_state.sql"))?;
+        apply_migration(connection, include_str!("../migrations/0002_reminder_delivery_state.sql"))?;
         version = 2;
     }
     if version < 3 {
-        connection.execute_batch(include_str!("../migrations/0003_reminder_snooze.sql"))?;
+        apply_migration(connection, include_str!("../migrations/0003_reminder_snooze.sql"))?;
         version = 3;
     }
     if version < 4 {
-        connection.execute_batch(include_str!("../migrations/0004_note_categories_tags.sql"))?;
+        apply_migration(connection, include_str!("../migrations/0004_note_categories_tags.sql"))?;
         version = 4;
     }
     if version < 5 {
-        connection.execute_batch(include_str!("../migrations/0005_task_state_history.sql"))?;
+        apply_migration(connection, include_str!("../migrations/0005_task_state_history.sql"))?;
         version = 5;
     }
     if version < 6 {
-        connection.execute_batch(include_str!("../migrations/0006_note_window_monitor_scale.sql"))?;
+        apply_migration(connection, include_str!("../migrations/0006_note_window_monitor_scale.sql"))?;
     }
     Ok(())
 }
@@ -52,6 +68,35 @@ mod tests {
     use super::*;
 
 
+
+    #[test]
+    fn failed_migration_rolls_back_schema_changes_and_user_version() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(
+            "CREATE TABLE existing (id INTEGER PRIMARY KEY); PRAGMA user_version = 1;",
+        ).expect("baseline schema should initialize");
+
+        let error = apply_migration(
+            &connection,
+            "ALTER TABLE existing ADD COLUMN partial TEXT;
+             INSERT INTO missing_table (id) VALUES (1);
+             PRAGMA user_version = 2;",
+        ).expect_err("migration should fail after its first schema change");
+        assert!(error.to_string().contains("missing_table"));
+
+        let column_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('existing') WHERE name = 'partial'",
+            [],
+            |row| row.get(0),
+        ).expect("column metadata should be queryable");
+        let version: i64 = connection.query_row(
+            "PRAGMA user_version",
+            [],
+            |row| row.get(0),
+        ).expect("schema version should be readable");
+        assert_eq!(column_count, 0, "failed migration must roll back its DDL");
+        assert_eq!(version, 1, "failed migration must preserve the previous schema version");
+    }
 
     #[test]
     fn upgrades_existing_v1_database_without_losing_data() {
