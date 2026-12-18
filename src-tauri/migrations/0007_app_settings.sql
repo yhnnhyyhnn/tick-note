@@ -1,9 +1,12 @@
--- Store application preferences as small, versioned key/value records.
--- Shortcut settings are persisted together so the two actions change atomically.
-CREATE TABLE app_settings (
-  key TEXT PRIMARY KEY NOT NULL,
-  value TEXT NOT NULL,
-  updated_at INTEGER NOT NULL
-);
+-- The initial schema already created app_settings(key, value_json).
+-- Evolve that legacy table in place so existing preferences are preserved.
+ALTER TABLE app_settings
+  ADD COLUMN value TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE app_settings
+  ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;
+
+UPDATE app_settings
+SET value = value_json;
 
 PRAGMA user_version = 7;

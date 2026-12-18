@@ -3428,6 +3428,19 @@ mod global_shortcut_settings_tests {
     use super::*;
     use rusqlite::Connection;
 
+    fn migrated_legacy_settings_connection() -> Connection {
+        let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(
+            "CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY NOT NULL,
+                value_json TEXT NOT NULL
+            );",
+        ).expect("legacy settings schema should initialize");
+        connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
+            .expect("legacy settings schema should migrate");
+        connection
+    }
+
     #[test]
     fn defaults_are_valid_distinct_global_shortcuts() {
         let (settings, manager, new_note) =
@@ -3458,19 +3471,39 @@ mod global_shortcut_settings_tests {
 
     #[test]
     fn missing_persisted_settings_fall_back_to_defaults() {
-        let connection = Connection::open_in_memory().expect("database should open");
-        connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
-            .expect("settings table should initialize");
+        let connection = migrated_legacy_settings_connection();
         let settings = load_global_shortcut_settings(&connection)
             .expect("legacy database without a settings row should use defaults");
         assert_eq!(settings, GlobalShortcutSettings::default());
     }
 
     #[test]
-    fn malformed_persisted_settings_fall_back_to_defaults() {
+    fn legacy_settings_values_survive_schema_migration() {
         let connection = Connection::open_in_memory().expect("database should open");
+        connection.execute_batch(
+            "CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY NOT NULL,
+                value_json TEXT NOT NULL
+            );
+            INSERT INTO app_settings (key, value_json)
+            VALUES ('legacy.preference', '{\"enabled\":true}');",
+        ).expect("legacy settings should initialize");
+
         connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
-            .expect("settings table should initialize");
+            .expect("legacy settings schema should migrate");
+
+        let (value, updated_at): (String, i64) = connection.query_row(
+            "SELECT value, updated_at FROM app_settings WHERE key = 'legacy.preference'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("migrated setting should be readable");
+        assert_eq!(value, "{\"enabled\":true}");
+        assert_eq!(updated_at, 0, "legacy settings receive a neutral migration timestamp");
+    }
+
+    #[test]
+    fn malformed_persisted_settings_fall_back_to_defaults() {
+        let connection = migrated_legacy_settings_connection();
         connection.execute(
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, 1)",
             params![GLOBAL_SHORTCUT_SETTINGS_KEY, "{not-json"],
@@ -3483,9 +3516,7 @@ mod global_shortcut_settings_tests {
 
     #[test]
     fn persisted_shortcut_settings_round_trip() {
-        let connection = Connection::open_in_memory().expect("database should open");
-        connection.execute_batch(include_str!("../migrations/0007_app_settings.sql"))
-            .expect("settings table should initialize");
+        let connection = migrated_legacy_settings_connection();
         let (settings, _, _) = normalize_global_shortcut_settings(GlobalShortcutSettings {
             open_manager: "Control+Shift+KeyM".to_string(),
             new_note: "Alt+Shift+KeyN".to_string(),
