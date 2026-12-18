@@ -147,6 +147,7 @@ const editReminderLead = ref(0);
 const editReminderRecurrence = ref("none");
 const calendarDate = ref(new Date());
 const autostartEnabled = ref(false);
+const autostartError = ref("");
 type GlobalShortcutSettings = { openManager: string; newNote: string };
 const defaultGlobalShortcuts: GlobalShortcutSettings = {
   openManager: "control+alt+KeyN",
@@ -595,8 +596,13 @@ async function loadDashboardStats() {
   catch (error) { console.warn("Dashboard metrics are available in the Tauri desktop runtime", error); }
 }
 async function loadSettings() {
-  try { autostartEnabled.value = await invoke<boolean>("get_autostart_enabled"); }
-  catch (error) { console.warn("Autostart settings are available in the Windows desktop runtime", error); }
+  try {
+    autostartEnabled.value = await invoke<boolean>("get_autostart_enabled");
+    autostartError.value = "";
+  } catch (error) {
+    autostartError.value = "无法读取开机启动状态：" + String(error);
+    console.warn("Unable to read Windows autostart state", error);
+  }
   try {
     const loaded = await invoke<GlobalShortcutSettings>("get_global_shortcut_settings");
     globalShortcuts.value = {...loaded};
@@ -679,10 +685,13 @@ function resetGlobalShortcuts() {
   void saveGlobalShortcuts({...defaultGlobalShortcuts});
 }
 async function toggleAutostart(enabled: boolean) {
+  autostartError.value = "";
   try {
     await invoke("set_autostart_enabled", { enabled });
     autostartEnabled.value = enabled;
-  } catch (error) { backupStatus.value = String(error); }
+  } catch (error) {
+    autostartError.value = "开机启动设置失败，当前状态未更改：" + String(error);
+  }
 }
 async function exportBackup() {
   try {
@@ -1142,7 +1151,7 @@ onBeforeUnmount(() => {
         <template v-else-if="activeNav==='settings'">
           <div class="page-heading"><div><div class="date-label">PREFERENCES & DATA</div><h1>设置</h1><p>管理启动行为和本地数据安全。</p></div></div>
           <div class="settings-layout">
-            <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartEnabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
+            <article class="panel settings-card"><h2>启动与窗口</h2><div class="setting-row"><div><strong>开机自动启动</strong><small>登录 Windows 后自动运行 Tick Note。</small></div><button class="toggle-button" :class="{enabled:autostartEnabled}" @click="toggleAutostart(!autostartEnabled)">{{autostartError?'状态未知':autostartEnabled?'已开启':'已关闭'}}</button></div><p v-if="autostartError" class="shortcut-error" role="alert">{{autostartError}}</p><div class="setting-row"><div><strong>关闭管理中心时隐藏到托盘</strong><small>关闭窗口不会退出程序，提醒服务继续运行。</small></div><span class="setting-fixed">默认开启</span></div></article>
             <article class="panel settings-card shortcut-settings-card">
               <div class="panel-heading"><div><h2>全局快捷键</h2><p>在其他应用中也可以使用；修改后立即生效。</p></div><button class="text-button" :disabled="shortcutSaving" @click="resetGlobalShortcuts">恢复默认</button></div>
               <div class="setting-row shortcut-setting-row"><div><strong>打开管理中心</strong><small>显示 Tick Note 管理中心。</small></div><div class="shortcut-controls"><kbd>{{formatShortcut(globalShortcuts.openManager)}}</kbd><button class="secondary-button" :disabled="shortcutSaving" @click="beginShortcutCapture('openManager')">{{recordingShortcut==='openManager'?'请按下组合键…':'录制快捷键'}}</button></div></div>
