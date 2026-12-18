@@ -51,6 +51,7 @@ type NoteTagLink = {note_id:string;id:string;name:string;color:string};
 const deletedNotes = ref<NoteListItem[]>([]);
 const trashTab = ref<"tasks" | "notes">("tasks");
 const newTaskTitle = ref("");
+const newTaskError = ref("");
 const newTaskDue = ref("");
 const newTaskLead = ref(0);
 const newTaskRecurrence = ref("none");
@@ -725,13 +726,25 @@ async function importBackup() {
 }
 async function createTask() {
   const cleanTitle = newTaskTitle.value.trim();
-  if (!cleanTitle) return;
+  if (!cleanTitle) {
+    newTaskError.value = "任务标题不能为空。";
+    return;
+  }
+  newTaskError.value = "";
+  const dueAt = newTaskDue.value ? Math.floor(new Date(newTaskDue.value).getTime() / 1000) : null;
+  if (dueAt !== null && !Number.isFinite(dueAt)) {
+    newTaskError.value = "截止时间格式无效，请重新选择。";
+    return;
+  }
   try {
-    const dueAt = newTaskDue.value ? Math.floor(new Date(newTaskDue.value).getTime() / 1000) : null;
-    const taskId = await invoke<string>("create_task", { title: cleanTitle, description: "", dueAt, priority: 2, noteId: null, categoryId: newTaskCategory.value || null });
-    if (dueAt !== null) {
-      await invoke("create_reminder", { taskId, dueAt, leadMinutes: newTaskLead.value, recurrenceRule: newTaskRecurrence.value === "none" ? null : newTaskRecurrence.value });
-    }
+    await invoke<string>("create_task_with_reminder", {
+      title: cleanTitle,
+      dueAt,
+      priority: 2,
+      categoryId: newTaskCategory.value || null,
+      leadMinutes: newTaskLead.value,
+      recurrenceRule: newTaskRecurrence.value === "none" ? null : newTaskRecurrence.value
+    });
     newTaskTitle.value = "";
     newTaskDue.value = "";
     newTaskLead.value = 0;
@@ -739,7 +752,9 @@ async function createTask() {
     newTaskCategory.value = "";
     await loadTasks();
     await loadDashboardStats();
-  } catch (error) { console.error("Unable to create task or reminder", error); }
+  } catch (error) {
+    newTaskError.value = "任务创建失败，未保存任务或提醒：" + String(error);
+  }
 }
 async function toggleTask(id: string) {
   const task = tasks.value.find((item) => item.id === id);
@@ -1084,6 +1099,7 @@ onBeforeUnmount(() => {
         <template v-else-if="activeNav==='tasks'">
           <div class="page-heading"><div><div class="date-label">TASK MANAGEMENT</div><h1>任务中心</h1><p>记录要做的事，持续跟踪完成进度。</p></div><div class="view-switch"><button :class="{active:taskView==='list'}" @click="taskView='list'">列表</button><button :class="{active:taskView==='board'}" @click="taskView='board'">看板</button></div></div>
           <form class="task-create-form" @submit.prevent="createTask"><input v-model="newTaskTitle" placeholder="添加一个新任务…" maxlength="240"/><input v-model="newTaskDue" type="datetime-local" aria-label="截止时间"/><select v-model.number="newTaskLead" aria-label="提前提醒"><option :value="0">到期提醒</option><option :value="5">提前 5 分钟</option><option :value="15">提前 15 分钟</option><option :value="30">提前 30 分钟</option><option :value="60">提前 1 小时</option><option :value="1440">提前 1 天</option></select><select v-model="newTaskRecurrence" aria-label="重复提醒"><option value="none">不重复</option><option value="daily">每天重复</option><option value="weekly">每周重复</option><option value="monthly">每月重复</option></select><select v-model="newTaskCategory" aria-label="任务分类"><option value="">未分类</option><option v-for="category in categories" :key="category.id" :value="category.id">{{category.name}}</option></select><button class="primary-button" type="submit">添加任务</button></form>
+          <p v-if="newTaskError" class="backup-status" role="alert">{{newTaskError}}</p>
           <div class="task-filter-toolbar">
             <input v-model="taskSearch" type="search" placeholder="搜索任务标题或描述…" aria-label="搜索任务"/>
             <select v-model="taskStatusFilter" aria-label="按状态筛选">
