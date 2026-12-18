@@ -1700,15 +1700,36 @@ fn reminder_recurrence_anchor(trigger_at: i64, lead_minutes: i64) -> i64 {
 }
 
 fn next_recurrence_after(scheduled_at: i64, rule: &str, now: i64) -> Option<i64> {
-    use chrono::{Duration, Months, TimeZone};
+    use chrono::{Datelike, Duration, Months, TimeZone};
     let anchor = chrono::Local.timestamp_opt(scheduled_at, 0).single()?.naive_local();
+    let now_local = chrono::Local.timestamp_opt(now, 0).single()?.naive_local();
 
-    // Calculate every occurrence from the original anchor. Repeatedly adding one
-    // month to a clamped date would drift Jan 31 -> Feb 28 -> Mar 28.
-    for occurrence in 1..=1000 {
+    // Jump close to the next candidate based on local calendar dates rather than
+    // scanning a fixed number of past occurrences. This keeps reminders valid
+    // after multi-year shutdowns while preserving wall-clock and DST behavior.
+    // Calculate every monthly candidate from the original anchor so Jan 31 ->
+    // Feb 28 -> Mar 31 does not drift to the 28th.
+    let elapsed_days = now_local.date().signed_duration_since(anchor.date()).num_days();
+    let first_occurrence = match rule {
+        "daily" => elapsed_days.max(1),
+        "weekly" => (elapsed_days / 7).max(1),
+        "monthly" => {
+            let elapsed_months = (i64::from(now_local.year()) - i64::from(anchor.year())) * 12
+                + i64::from(now_local.month() as i32 - anchor.month() as i32);
+            elapsed_months.max(1)
+        }
+        _ => return None,
+    };
+    let first_occurrence: u32 = first_occurrence.try_into().ok()?;
+
+    // The date-derived candidate can already have passed today (or this week /
+    // month). Check a small number of adjacent candidates to find the first
+    // future wall-clock occurrence, including DST gap adjustments.
+    for offset in 0..=2_u32 {
+        let occurrence = first_occurrence.checked_add(offset)?;
         let naive = match rule {
-            "daily" => anchor.checked_add_signed(Duration::days(occurrence as i64))?,
-            "weekly" => anchor.checked_add_signed(Duration::weeks(occurrence as i64))?,
+            "daily" => anchor.checked_add_signed(Duration::days(i64::from(occurrence)))?,
+            "weekly" => anchor.checked_add_signed(Duration::weeks(i64::from(occurrence)))?,
             "monthly" => anchor.checked_add_months(Months::new(occurrence))?,
             _ => return None,
         };
@@ -3507,7 +3528,7 @@ mod reminder_task_eligibility_tests {
 #[cfg(test)]
 mod reminder_tests {
     use super::{next_recurrence_after, resolve_local_datetime};
-    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone};
+    use chrono::{Datelike, NaiveDate, NaiveTime, TimeZone, Timelike};
 
     #[test]
     fn daily_recurrence_moves_to_a_future_local_time() {
@@ -3516,6 +3537,32 @@ mod reminder_tests {
         let next = next_recurrence_after(scheduled_at, "daily", now)
             .expect("daily recurrence should produce a future occurrence");
         assert!(next > now);
+    }
+
+    #[test]
+    fn daily_recurrence_advances_after_more_than_one_thousand_missed_occurrences() {
+        let anchor = NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_time(NaiveTime::from_hms_opt(9, 0, 0).unwrap());
+        let scheduled_at = chrono::Local
+            .from_local_datetime(&anchor)
+            .single()
+            .expect("anchor should be a valid local time")
+            .timestamp();
+        let now = chrono::Local
+            .from_local_datetime(
+                &(anchor + chrono::Duration::days(1_500) + chrono::Duration::hours(10))
+            )
+            .single()
+            .expect("current local time should be valid")
+            .timestamp();
+
+        let next = next_recurrence_after(scheduled_at, "daily", now)
+            .expect("daily recurrence should survive more than 1,000 missed occurrences");
+        assert!(next > now);
+        let next_local = chrono::Local.timestamp_opt(next, 0).single().unwrap();
+        assert_eq!((next_local.year(), next_local.month(), next_local.day(), next_local.hour()),
+                   (2024, 2, 10, 9));
     }
 
     #[test]
