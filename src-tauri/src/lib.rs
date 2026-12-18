@@ -2708,9 +2708,9 @@ fn set_global_shortcut_settings(
         ));
     }
 
-    let persist_result = {
-        let connection = db.0.lock().map_err(|error| error.to_string())?;
-        save_global_shortcut_settings(&connection, &settings)
+    let persist_result = match db.0.lock() {
+        Ok(connection) => save_global_shortcut_settings(&connection, &settings),
+        Err(error) => Err(format!("锁定设置数据库失败：{error}")),
     };
     if let Err(error) = persist_result {
         let _ = shortcuts.unregister(new_manager);
