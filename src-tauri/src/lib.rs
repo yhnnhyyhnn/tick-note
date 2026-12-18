@@ -6471,3 +6471,63 @@ mod recurring_reminder_restore_tests {
         }
     }
 }
+
+
+#[cfg(test)]
+mod atomic_task_reminder_creation_tests {
+    use super::create_task_with_reminder_record;
+    use crate::storage;
+    use std::path::Path;
+
+    #[test]
+    fn creates_task_and_reminder_together() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        let task_id = create_task_with_reminder_record(
+            &mut connection, "Plan release", Some(2_000), 2, None, 15, Some("weekly"), 1_000,
+        ).unwrap();
+        let task: (String, Option<i64>) = connection.query_row(
+            "SELECT title, due_at FROM tasks WHERE id = ?1", [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let reminder: (String, i64, Option<String>, Option<i64>, bool) = connection.query_row(
+            "SELECT task_id, lead_minutes, recurrence_rule, next_fire_at, is_enabled FROM reminders WHERE task_id = ?1",
+            [&task_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        ).unwrap();
+        assert_eq!(task, ("Plan release".to_string(), Some(2_000)));
+        assert_eq!(reminder, (task_id, 15, Some("weekly".to_string()), Some(1_100), true));
+    }
+
+    #[test]
+    fn creates_task_without_reminder_when_no_due_date_is_selected() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        let task_id = create_task_with_reminder_record(
+            &mut connection, "Capture idea", None, 2, None, 0, None, 1_000,
+        ).unwrap();
+        let task_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE id = ?1", [&task_id], |row| row.get(0),
+        ).unwrap();
+        let reminder_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminders WHERE task_id = ?1", [&task_id], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(task_count, 1);
+        assert_eq!(reminder_count, 0);
+    }
+
+    #[test]
+    fn invalid_reminder_options_do_not_leave_a_partial_task() {
+        let mut connection = storage::open(Path::new(":memory:")).unwrap();
+        assert!(create_task_with_reminder_record(
+            &mut connection, "Broken setup", Some(2_000), 2, None, 0, Some("yearly"), 1_000,
+        ).is_err());
+        let task_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE title = 'Broken setup'", [], |row| row.get(0),
+        ).unwrap();
+        let reminder_count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM reminders r JOIN tasks t ON t.id = r.task_id WHERE t.title = 'Broken setup'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(task_count, 0);
+        assert_eq!(reminder_count, 0);
+    }
+}
