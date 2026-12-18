@@ -2546,6 +2546,10 @@ struct BackupRestoreResult {
     warnings: Vec<String>,
 }
 
+fn is_reminder_popup_window(label: &str) -> bool {
+    label.starts_with("reminder-")
+}
+
 fn ensure_note_windows_hidden(
     visibility_results: impl IntoIterator<Item = Result<bool, String>>,
 ) -> Result<(), String> {
@@ -2567,8 +2571,15 @@ fn ensure_note_windows_hidden(
 
 #[tauri::command]
 fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<BackupRestoreResult, String> {
-    let note_windows: Vec<_> = app.webview_windows().into_values()
+    let windows = app.webview_windows();
+    let note_windows: Vec<_> = windows.values()
         .filter(|window| window.label().starts_with("note-"))
+        .cloned()
+        .collect();
+    // Reminder popups are snapshots of a particular execution. Keep their
+    // handles so they can be invalidated after a successful database restore.
+    let reminder_windows: Vec<_> = windows.into_values()
+        .filter(|window| is_reminder_popup_window(window.label()))
         .collect();
     ensure_note_windows_hidden(
         note_windows.iter().map(|window| window.is_visible().map_err(|error| error.to_string()))
@@ -2582,9 +2593,18 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
     restore_database_connection(&source, &mut destination)?;
     drop(destination);
 
+    // Existing reminder popups refer to execution IDs from the old database.
+    // Destroy them so stale actions cannot target records replaced by this restore.
+    let mut recovery_failures = Vec::new();
+    for window in reminder_windows {
+        let label = window.label().to_string();
+        if let Err(error) = window.destroy() {
+            recovery_failures.push((label, error.to_string()));
+        }
+    }
+
     // Existing hidden note webviews still hold their pre-restore content in memory.
     // Destroy them so a later reopen always reads the restored database.
-    let mut recovery_failures = Vec::new();
     for window in note_windows {
         let label = window.label().to_string();
         if let Err(error) = window.destroy() {
@@ -6031,6 +6051,19 @@ mod note_window_prepare_transaction_tests {
     }
 }
 
+
+#[cfg(test)]
+mod reminder_popup_restore_tests {
+    use super::is_reminder_popup_window;
+
+    #[test]
+    fn restore_identifies_reminder_popup_windows_without_matching_other_surfaces() {
+        assert!(is_reminder_popup_window("reminder-reminder-1-execution-1"));
+        assert!(!is_reminder_popup_window("note-note-1"));
+        assert!(!is_reminder_popup_window("manager"));
+        assert!(!is_reminder_popup_window("reminder"));
+    }
+}
 
 #[cfg(test)]
 mod backup_restore_visibility_guard_tests {
