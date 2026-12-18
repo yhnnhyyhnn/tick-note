@@ -3512,7 +3512,9 @@ mod global_shortcut_settings_tests {
         ).expect("malformed setting should be inserted");
         assert_eq!(
             load_global_shortcut_settings(&connection).expect("fallback should load"),
-            GlobalShortcutSettings::default()
+            normalize_global_shortcut_settings(GlobalShortcutSettings::default())
+                .expect("default shortcuts should normalize")
+                .0
         );
     }
 
