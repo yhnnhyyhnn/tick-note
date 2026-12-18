@@ -791,8 +791,8 @@ async function loadNoteTasks(): Promise<boolean> {
     return false;
   }
 }
-async function refreshNoteWindowFromDatabase() {
-  if (!isNoteWindow) return;
+async function refreshNoteWindowFromDatabase(): Promise<boolean> {
+  if (!isNoteWindow) return false;
   refreshing.value = true;
   refreshError.value = "";
   try {
@@ -818,9 +818,11 @@ async function refreshNoteWindowFromDatabase() {
     }
     saved.value = true;
     refreshing.value = false;
+    return true;
   } catch (error) {
     refreshError.value = String(error);
     console.warn("Unable to refresh note window from SQLite", error);
+    return false;
   }
 }
 async function createNoteTask() {
@@ -885,8 +887,17 @@ onMounted(async () => {
   }
   if (isNoteWindow) {
     try {
-      unlistenNoteRefresh = await listen("refresh-note-window", () => {
-        void refreshNoteWindowFromDatabase();
+      unlistenNoteRefresh = await listen("refresh-note-window", async () => {
+        // Keep the native window hidden until every SQLite-backed field has
+        // refreshed successfully. Showing is an explicit acknowledgement.
+        if (!await refreshNoteWindowFromDatabase()) return;
+        try {
+          await invoke("show_current_note_window");
+        } catch (error) {
+          refreshing.value = true;
+          refreshError.value = "便签显示失败：" + String(error);
+          console.warn("Unable to show refreshed note window", error);
+        }
       });
       unlistenNoteHide = await listen("request-hide-note-window", () => {
         void hideCurrent();
