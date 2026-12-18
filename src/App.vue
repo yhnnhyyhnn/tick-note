@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getAnalyticsBounds, getAnalyticsMetrics, getHistoricalAnalyticsDays } from "./analytics";
 import { sortTasks, type TaskSortDirection, type TaskSortField } from "./taskSorting";
 import { getBackupRestoreStatus, type BackupRestoreResult } from "./backupRestoreStatus";
@@ -72,6 +72,7 @@ let unlistenReminder: (() => void) | undefined;
 let unlistenNavigateTask: (() => void) | undefined;
 let unlistenNavigateSettings: (() => void) | undefined;
 let unlistenReminderStatus: (() => void) | undefined;
+let unlistenNoteRefreshFailure: (() => void) | undefined;
 let unlistenNoteRefresh: (() => void) | undefined;
 let unlistenNoteHide: (() => void) | undefined;
 const selectedTaskId = ref("");
@@ -883,6 +884,9 @@ onMounted(async () => {
       unlistenReminderStatus = await listen("reminder-delivery-status", () => {
         if (activeNav.value === "reminders") void loadReminders();
       });
+      unlistenNoteRefreshFailure = await listen<{note_id:string;message:string}>("note-window-refresh-failed", (event) => {
+        reminderNotice.value = "便签 " + event.payload.note_id.slice(0, 8) + " 同步失败，窗口保持隐藏：" + event.payload.message;
+      });
     } catch (error) { console.warn("Reminder event listener unavailable in browser preview", error); }
   }
   if (isNoteWindow) {
@@ -890,12 +894,24 @@ onMounted(async () => {
       unlistenNoteRefresh = await listen("refresh-note-window", async () => {
         // Keep the native window hidden until every SQLite-backed field has
         // refreshed successfully. Showing is an explicit acknowledgement.
-        if (!await refreshNoteWindowFromDatabase()) return;
+        if (!await refreshNoteWindowFromDatabase()) {
+          try {
+            await emit("note-window-refresh-failed", { note_id: noteId, message: refreshError.value });
+          } catch (error) {
+            console.warn("Unable to report note refresh failure to the manager", error);
+          }
+          return;
+        }
         try {
           await invoke("show_current_note_window");
         } catch (error) {
           refreshing.value = true;
           refreshError.value = "便签显示失败：" + String(error);
+          try {
+            await emit("note-window-refresh-failed", { note_id: noteId, message: refreshError.value });
+          } catch (reportError) {
+            console.warn("Unable to report note show failure to the manager", reportError);
+          }
           console.warn("Unable to show refreshed note window", error);
         }
       });
@@ -923,6 +939,7 @@ onBeforeUnmount(() => {
   unlistenNavigateTask?.();
   unlistenNavigateSettings?.();
   unlistenReminderStatus?.();
+  unlistenNoteRefreshFailure?.();
   unlistenNoteRefresh?.();
   unlistenNoteHide?.();
 });
