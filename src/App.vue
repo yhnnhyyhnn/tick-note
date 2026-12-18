@@ -153,6 +153,7 @@ const defaultGlobalShortcuts: GlobalShortcutSettings = {
   newNote: "shift+control+alt+KeyN"
 };
 const globalShortcuts = ref<GlobalShortcutSettings>({...defaultGlobalShortcuts});
+const appliedGlobalShortcuts = ref<GlobalShortcutSettings>({...defaultGlobalShortcuts});
 const shortcutError = ref("");
 const shortcutSaving = ref(false);
 const recordingShortcut = ref<keyof GlobalShortcutSettings | null>(null);
@@ -597,7 +598,9 @@ async function loadSettings() {
   try { autostartEnabled.value = await invoke<boolean>("get_autostart_enabled"); }
   catch (error) { console.warn("Autostart settings are available in the Windows desktop runtime", error); }
   try {
-    globalShortcuts.value = await invoke<GlobalShortcutSettings>("get_global_shortcut_settings");
+    const loaded = await invoke<GlobalShortcutSettings>("get_global_shortcut_settings");
+    globalShortcuts.value = {...loaded};
+    appliedGlobalShortcuts.value = {...loaded};
     shortcutError.value = "";
   } catch (error) {
     shortcutError.value = "读取全局快捷键失败：" + String(error);
@@ -662,8 +665,11 @@ async function saveGlobalShortcuts(next: GlobalShortcutSettings) {
   shortcutSaving.value = true;
   shortcutError.value = "";
   try {
-    globalShortcuts.value = await invoke<GlobalShortcutSettings>("set_global_shortcut_settings", { settings: next });
+    const saved = await invoke<GlobalShortcutSettings>("set_global_shortcut_settings", { settings: next });
+    globalShortcuts.value = {...saved};
+    appliedGlobalShortcuts.value = {...saved};
   } catch (error) {
+    globalShortcuts.value = {...appliedGlobalShortcuts.value};
     shortcutError.value = "快捷键未更改：" + String(error);
   } finally {
     shortcutSaving.value = false;
