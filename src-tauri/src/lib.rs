@@ -349,9 +349,10 @@ fn create_note_window(
             );
         }
     }
-    // Keep newly created note windows hidden until the Vue surface has
-    // loaded the latest SQLite-backed content and checklist. The frontend
-    // acknowledges a successful refresh through show_current_note_window.
+    // Show the native window immediately so WebView2 can initialize and run
+    // the Vue onMounted refresh. The full-window synchronization cover keeps
+    // stale/empty content inaccessible until SQLite refresh succeeds; the
+    // frontend then acknowledges readiness through show_current_note_window.
     Ok(label)
 }
 
