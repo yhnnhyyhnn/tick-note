@@ -9,6 +9,7 @@ on:
         type: string
 
 permissions:
+  actions: read
   contents: write
 
 concurrency:
@@ -23,6 +24,37 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag_name }}
+          fetch-depth: 0
+
+      - name: Verify release commit is on main and has successful full CI
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tagCommit = (git rev-parse HEAD).Trim()
+          git fetch origin main --no-tags
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not fetch main to validate the release commit."
+          }
+          git merge-base --is-ancestor $tagCommit origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "The release tag must point to a commit reachable from main."
+          }
+
+          $runsJson = gh api "repos/$env:GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&per_page=100"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not query full CI history for the release commit."
+          }
+          $runs = $runsJson | ConvertFrom-Json
+          $successfulRuns = @($runs.workflow_runs | Where-Object {
+            $_.head_sha -eq $tagCommit -and $_.conclusion -eq "success"
+          })
+          if ($successfulRuns.Count -eq 0) {
+            throw "The exact release commit has no successful full CI run on main."
+          }
+          Write-Host "Release commit $tagCommit is on main and has a successful full CI run."
 
       - name: Verify release tag and version metadata
         shell: pwsh
