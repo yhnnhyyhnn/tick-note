@@ -331,7 +331,7 @@ fn create_note_window(
     .always_on_top(always_on_top)
     .skip_taskbar(true)
     .resizable(true)
-    .visible(false);
+    .visible(true);
     let monitors = note_monitor_work_areas(&app);
     let restored_position = resolve_saved_note_window_position(
         x, y, width, height, monitor_id.as_deref(), saved_scale_factor, &monitors,
