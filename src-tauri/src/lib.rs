@@ -268,11 +268,15 @@ fn prepare_note_window_record(
 }
 
 #[tauri::command]
-fn create_note_window(
+async fn create_note_window(
     app: AppHandle,
-    db: State<'_, storage::DbState>,
     note_id: Option<String>,
 ) -> Result<String, String> {
+    // WebviewWindowBuilder::build can deadlock WebView2 when called from a
+    // synchronous Tauri command on Windows. Async commands run on Tauri's
+    // async executor, keeping the UI thread free while the native WebView is
+    // created.
+    let db = app.state::<storage::DbState>();
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{id}");
     // Inspect an existing native window before changing its persisted visibility.
@@ -2684,7 +2688,7 @@ fn ensure_note_windows_hidden(
 }
 
 #[tauri::command]
-fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<BackupRestoreResult, String> {
+async fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path: String) -> Result<BackupRestoreResult, String> {
     let path = std::path::PathBuf::from(source_path);
     if !path.is_file() { return Err("Backup file does not exist".to_string()); }
     let safe_source = ensure_restore_source_is_not_live_database(&path, &db.1)?;
@@ -2728,7 +2732,7 @@ fn restore_database(app: AppHandle, db: State<'_, storage::DbState>, source_path
             recovery_failures.push((label, error.to_string()));
         }
     }
-    if let Err(error) = restore_note_windows(&app) {
+    if let Err(error) = restore_note_windows(&app).await {
         recovery_failures.push(("note-window recreation".to_string(), error));
     }
     let warnings = if recovery_failures.is_empty() {
@@ -3152,7 +3156,15 @@ fn format_note_window_recovery_failures(failures: &[(String, String)]) -> String
         .join("; ")
 }
 
-fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
+fn spawn_create_note_window(app: AppHandle, note_id: Option<String>, source: &'static str) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = create_note_window(app.clone(), note_id).await {
+            log_app_diagnostic(&app, source, &format!("Could not create a desktop note: {error}"));
+        }
+    });
+}
+
+async fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
     let note_ids = {
         let state = app.state::<storage::DbState>();
         let connection = state.0.lock()
@@ -3161,8 +3173,7 @@ fn restore_note_windows(app: &AppHandle) -> Result<(), String> {
     };
     let mut failures = Vec::new();
     for note_id in note_ids {
-        let state = app.state::<storage::DbState>();
-        if let Err(error) = create_note_window(app.clone(), state, Some(note_id.clone())) {
+        if let Err(error) = create_note_window(app.clone(), Some(note_id.clone())).await {
             // Preparation marks the window hidden before attempting native
             // creation. Restore the prior visible preference on failure so a
             // transient startup/backup-recovery error is retried next launch.
@@ -3409,10 +3420,7 @@ pub fn run() {
                         };
                         match action {
                             Some("new-note") => {
-                                let state = app.state::<storage::DbState>();
-                                if let Err(error) = create_note_window(app.clone(), state, None) {
-                                    log_app_diagnostic(app, "global-shortcut", &format!("Could not create a note: {error}"));
-                                }
+                                spawn_create_note_window(app.clone(), None, "global-shortcut");
                             }
                             Some("open-manager") => {
                                 if let Err(error) = show_management_center(app.clone()) {
@@ -3456,10 +3464,7 @@ pub fn run() {
                         }
                     }
                     "new-note" => {
-                        let state = app.state::<storage::DbState>();
-                        if let Err(error) = create_note_window(app.clone(), state, None) {
-                            log_app_diagnostic(app, "tray-menu", &format!("Could not create a note from tray menu: {error}"));
-                        }
+                        spawn_create_note_window(app.clone(), None, "tray-menu");
                     }
                     "toggle-notes" => toggle_all_note_windows(app),
                     "settings" => {
@@ -3483,9 +3488,12 @@ pub fn run() {
                 })
                 .build(app)?;
 
-            if let Err(error) = restore_note_windows(app.handle()) {
-                log_app_diagnostic(app.handle(), "note-window-restore", &format!("Startup note-window restore failed: {error}"));
-            }
+            let startup_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = restore_note_windows(&startup_app).await {
+                    log_app_diagnostic(&startup_app, "note-window-restore", &format!("Startup note-window restore failed: {error}"));
+                }
+            });
             let startup_args: Vec<String> = std::env::args().collect();
             if !is_background_launch(&startup_args) {
                 if let Err(error) = show_management_center(app.handle().clone()) {
