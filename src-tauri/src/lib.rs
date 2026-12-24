@@ -5795,9 +5795,9 @@ mod reminder_scheduler_transaction_tests {
                  WHERE reminder_id = 'scheduler-reminder'
                  ORDER BY schedule_version",
             ).expect("execution query should prepare");
-            statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                .expect("executions should query")
-                .collect::<rusqlite::Result<Vec<_>>>()
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("executions should query");
+            rows.collect::<rusqlite::Result<Vec<_>>>()
                 .expect("execution rows should decode")
         };
         assert_eq!(executions, vec![
