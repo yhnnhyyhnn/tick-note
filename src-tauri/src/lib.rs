@@ -1953,6 +1953,16 @@ fn ready_reminder_query() -> String {
     )
 }
 
+fn reminder_occurrence_key(schedule_version: i64, scheduled_at: i64) -> String {
+    // Version 1 predates schedule-generation keys. Keep its timestamp-only
+    // identity so executions written before/at the v8 migration still dedupe.
+    if schedule_version <= 1 {
+        scheduled_at.to_string()
+    } else {
+        format!("v{schedule_version}:{scheduled_at}")
+    }
+}
+
 fn collect_due_reminder_notices(
     connection: &mut rusqlite::Connection,
     now: i64,
@@ -1978,11 +1988,9 @@ fn collect_due_reminder_notices(
     };
 
     for (reminder_id, scheduled_at, recurrence_rule, trigger_at, lead_minutes, schedule_version) in due_items {
-        // A rescheduled reminder may legitimately fire again at a timestamp
-        // used by an older schedule. Include the schedule generation in the
-        // unique occurrence key so historical executions do not suppress it.
-        // Legacy rows keep their timestamp-only keys and remain readable.
-        let occurrence_key = format!("v{schedule_version}:{scheduled_at}");
+        // Preserve timestamp-only keys for the original schedule generation;
+        // later generations may legitimately reuse a historical timestamp.
+        let occurrence_key = reminder_occurrence_key(schedule_version, scheduled_at);
         let execution_id = uuid::Uuid::new_v4().to_string();
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status, schedule_version) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
@@ -5764,6 +5772,13 @@ mod reminder_scheduler_transaction_tests {
             "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES ('scheduler-reminder', 'scheduler-task', 'at_time', 100, 0, ?1, 'local', 1, 100, 1, 1)",
             params![recurrence_rule],
         ).expect("due reminder should be inserted");
+    }
+
+    #[test]
+    fn occurrence_key_preserves_legacy_identity_for_schedule_generation_one() {
+        assert_eq!(super::reminder_occurrence_key(1, 100), "100");
+        assert_eq!(super::reminder_occurrence_key(2, 100), "v2:100");
+        assert_eq!(super::reminder_occurrence_key(3, 100), "v3:100");
     }
 
     #[test]
