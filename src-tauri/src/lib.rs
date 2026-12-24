@@ -1953,6 +1953,16 @@ fn ready_reminder_query() -> String {
     )
 }
 
+fn reminder_occurrence_key(schedule_version: i64, scheduled_at: i64) -> String {
+    // Version 1 predates schedule-generation keys. Keep its timestamp-only
+    // identity so executions written before/at the v8 migration still dedupe.
+    if schedule_version <= 1 {
+        scheduled_at.to_string()
+    } else {
+        format!("v{schedule_version}:{scheduled_at}")
+    }
+}
+
 fn collect_due_reminder_notices(
     connection: &mut rusqlite::Connection,
     now: i64,
@@ -1978,7 +1988,9 @@ fn collect_due_reminder_notices(
     };
 
     for (reminder_id, scheduled_at, recurrence_rule, trigger_at, lead_minutes, schedule_version) in due_items {
-        let occurrence_key = scheduled_at.to_string();
+        // Preserve timestamp-only keys for the original schedule generation;
+        // later generations may legitimately reuse a historical timestamp.
+        let occurrence_key = reminder_occurrence_key(schedule_version, scheduled_at);
         let execution_id = uuid::Uuid::new_v4().to_string();
         let inserted = tx.execute(
             "INSERT OR IGNORE INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status, schedule_version) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
@@ -5760,6 +5772,60 @@ mod reminder_scheduler_transaction_tests {
             "INSERT INTO reminders (id, task_id, kind, trigger_at, lead_minutes, recurrence_rule, timezone, is_enabled, next_fire_at, created_at, updated_at) VALUES ('scheduler-reminder', 'scheduler-task', 'at_time', 100, 0, ?1, 'local', 1, 100, 1, 1)",
             params![recurrence_rule],
         ).expect("due reminder should be inserted");
+    }
+
+    #[test]
+    fn occurrence_key_preserves_legacy_identity_for_schedule_generation_one() {
+        assert_eq!(super::reminder_occurrence_key(1, 100), "100");
+        assert_eq!(super::reminder_occurrence_key(2, 100), "v2:100");
+        assert_eq!(super::reminder_occurrence_key(3, 100), "v3:100");
+    }
+
+    #[test]
+    fn rescheduled_occurrence_can_fire_again_at_a_historical_timestamp() {
+        let mut connection = storage::open(Path::new(":memory:")).expect("schema should initialize");
+        add_due_reminder(&connection, None);
+
+        // Simulate a previously delivered schedule generation using the same
+        // timestamp that the user has now selected again.
+        connection.execute(
+            "INSERT INTO reminder_executions
+             (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status, schedule_version)
+             VALUES ('old-execution', 'scheduler-reminder', '100', 100, 100, 'delivered', 1)",
+            [],
+        ).expect("historical execution should be inserted");
+        connection.execute(
+            "UPDATE reminders SET schedule_version = 2 WHERE id = 'scheduler-reminder'",
+            [],
+        ).expect("rescheduling should advance the schedule generation");
+
+        let notices = collect_due_reminder_notices(&mut connection, 1_000)
+            .expect("new schedule occurrence should be collected");
+
+        assert_eq!(notices.len(), 1, "the historical timestamp must not suppress the new occurrence");
+        let executions: Vec<(String, i64, String)> = {
+            let mut statement = connection.prepare(
+                "SELECT occurrence_key, schedule_version, delivery_status
+                 FROM reminder_executions
+                 WHERE reminder_id = 'scheduler-reminder'
+                 ORDER BY schedule_version",
+            ).expect("execution query should prepare");
+            let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .expect("executions should query");
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .expect("execution rows should decode")
+        };
+        assert_eq!(executions, vec![
+            ("100".to_string(), 1, "delivered".to_string()),
+            ("v2:100".to_string(), 2, "pending".to_string()),
+        ]);
+
+        let reminder_state: (bool, Option<i64>) = connection.query_row(
+            "SELECT is_enabled, next_fire_at FROM reminders WHERE id = 'scheduler-reminder'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).expect("reminder state should be readable");
+        assert_eq!(reminder_state, (false, None), "one-shot schedule should be consumed normally");
     }
 
     #[test]
