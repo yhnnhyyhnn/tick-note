@@ -20,6 +20,10 @@ jobs:
     name: Build and stage Windows release
     runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag_name }}
+
       - name: Verify release tag and version metadata
         shell: pwsh
         env:
@@ -46,10 +50,6 @@ jobs:
           if ($changelog -notmatch $headingPattern) {
             throw "CHANGELOG.md must contain a dated release heading for $version; do not release an Unreleased section."
           }
-
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.tag_name }}
 
       - uses: actions/setup-node@v7
         with:
