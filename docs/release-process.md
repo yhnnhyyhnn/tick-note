@@ -5,7 +5,7 @@
 ## 发布前门禁
 
 1. 确认目标 commit 已合入 `main`，并且该精确 commit 已通过完整 CI（前端测试/构建、Rust check/tests、NSIS/MSI 构建和产物上传）。
-2. 在真实 Windows 设备完成 [Windows 验收清单](../windows-acceptance-checklist.md) 中适用的安装、升级、卸载、托盘、便签、通知、启动、DPI、多显示器、睡眠唤醒和备份恢复测试。记录 Windows build、设备/显示器/DPI、commit、结果及证据。
+2. 在真实 Windows 设备完成 [Windows 验收清单](windows-acceptance-checklist.md) 中适用的安装、升级、卸载、托盘、便签、通知、启动、DPI、多显示器、睡眠唤醒和备份恢复测试。记录 Windows build、设备/显示器/DPI、commit、结果及证据。
 3. 修复所有阻断发布的问题；明确记录未解决的非阻断问题和兼容性限制。
 4. 将 `CHANGELOG.md` 的 `Unreleased` 内容整理为带日期的版本章节，例如 `## [0.1.0] — 2026-12-24`，并保留新的空 `Unreleased` 区域。
 5. 确认 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 的版本一致，并将对应版本 tag（例如 `v0.1.0`）指向已验收的 commit。
