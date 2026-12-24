@@ -275,19 +275,29 @@ fn create_note_window(
 ) -> Result<String, String> {
     let id = note_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let label = format!("note-{id}");
+    // Inspect an existing native window before changing its persisted visibility.
+    // prepare_note_window_record marks the row hidden while a refresh is in flight;
+    // if the native visibility query failed after that write, SQLite could claim
+    // the note was hidden while its existing desktop window remained visible.
+    let existing = app.get_webview_window(&label);
+    let existing_was_visible = match existing.as_ref() {
+        Some(window) => Some(window.is_visible().map_err(|error| {
+            format!("Could not determine visibility before refreshing note {id}: {error}")
+        })?),
+        None => None,
+    };
+
     let now = now_unix();
     let (x, y, width, height, always_on_top, monitor_id, saved_scale_factor) = {
         let mut connection = db.0.lock().map_err(|e| e.to_string())?;
         prepare_note_window_record(&mut connection, &id, now)?
     };
 
-    if let Some(existing) = app.get_webview_window(&label) {
+    if let Some(existing) = existing {
         // A note can be reopened from the manager while it is still visible.
         // Hide it first as well, otherwise the asynchronous refresh would race
         // with an already-visible stale surface.
-        let was_visible = existing.is_visible().map_err(|error| {
-            format!("Could not determine visibility before refreshing note {id}: {error}")
-        })?;
+        let was_visible = existing_was_visible.unwrap_or(false);
         if was_visible {
             if let Err(hide_error) = existing.hide() {
                 let restore = persist_note_window_visible_state(&db, &id);
