@@ -2254,6 +2254,20 @@ fn execution_id_from_notification_extra(
         .map(str::to_owned)
 }
 
+fn task_can_receive_reminder_navigation(
+    connection: &rusqlite::Connection,
+    task_id: &str,
+) -> rusqlite::Result<bool> {
+    let query = format!(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks t
+            WHERE t.id = ?1 AND {}
+        )",
+        reminder_task_eligibility_predicate("t"),
+    );
+    connection.query_row(&query, params![task_id], |row| row.get(0))
+}
+
 fn validate_reminder_execution_for_task(
     connection: &rusqlite::Connection,
     task_id: &str,
