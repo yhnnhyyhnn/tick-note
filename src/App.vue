@@ -393,7 +393,7 @@ async function createNote() {
     await loadNotes();
   } catch (error) {
     console.error("Unable to create desktop note window", error);
-    window.alert("创建桌面便签失败：\\n" + String(error));
+    window.alert("创建桌面便签失败：\n" + String(error));
   }
 }
 async function openNoteWindow(id: string) {
