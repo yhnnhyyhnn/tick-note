@@ -38,7 +38,7 @@ Tick Note 是一款面向 Windows 的桌面便签与轻量任务管理应用，�
 环境要求：Node.js 22、Rust stable、Windows 10/11 和可用的 Microsoft WebView2 Runtime。
 
 ```powershell
-npm install
+npm ci
 npm run tauri -- dev
 ```
 
@@ -77,3 +77,4 @@ CI 构建成功只证明代码通过自动化检查并能生成安装包，**不
 - [用户指南](docs/user-guide.md)
 - [变更记录](CHANGELOG.md)
 - [Windows 验收清单](docs/windows-acceptance-checklist.md)
+- [Windows Release 流程](docs/release-process.md)
