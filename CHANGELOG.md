@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.0] — Unreleased
+
 ### Fixed
 - Abort tray show/hide-all when any native note-window visibility query fails, avoiding an unintended bulk show/hide decision based on an unknown state.
 
@@ -67,10 +69,6 @@
 - Restore note windows inside connected monitor work areas when a saved display is disconnected or the window is partially off-screen; retain monitor identity and DPI scale across restarts.
 - Allow snoozing a fired one-shot reminder even though its parent schedule is automatically disabled; paused recurring reminders remain ineligible.
 
-
-本文件记录开发过程中的用户可见变化。当前条目属于 0.1.0 开发基线，不表示该版本已正式发布。
-
-## 0.1.0 — Unreleased
 
 ### Added
 - Draggable desktop sticky notes with quick editing and automatic saving.
