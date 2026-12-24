@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 fn apply_migration(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
     connection.execute_batch("BEGIN IMMEDIATE;")?;
@@ -55,6 +55,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 7 {
         apply_migration(connection, include_str!("../migrations/0007_app_settings.sql"))?;
+        version = 7;
+    }
+    if version < 8 {
+        apply_migration(connection, include_str!("../migrations/0008_reminder_schedule_version.sql"))?;
     }
     Ok(())
 }
