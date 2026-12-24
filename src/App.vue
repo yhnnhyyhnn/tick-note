@@ -391,7 +391,10 @@ async function createNote() {
   try {
     await invoke("create_note_window", { noteId: crypto.randomUUID() });
     await loadNotes();
-  } catch (error) { console.error(error); window.alert("请在 Tauri 桌面模式中运行以创建原生便签窗口。"); }
+  } catch (error) {
+    console.error("Unable to create desktop note window", error);
+    window.alert("创建桌面便签失败：\n" + String(error));
+  }
 }
 async function openNoteWindow(id: string) {
   try { await invoke("create_note_window", { noteId: id }); }
