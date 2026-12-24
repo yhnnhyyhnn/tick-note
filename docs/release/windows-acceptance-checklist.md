@@ -2,20 +2,17 @@
 
 ## Latest CI installer artifact (2026-12-24)
 
-- Workflow run: [51515912071](https://github.com/yhnnhyyhnn/tick-note/actions/runs/51515912071)
-- Verified main commit: `35f30bbecc023ac8b3011cd024422ad03eb6546b`
+- Workflow run: [51536605919](https://github.com/yhnnhyyhnn/tick-note/actions/runs/51536605919)
+- Verified main commit: `51bb993953f02221a132f5da28b85f49aa9653a4`
 - Artifact: `tick-note-windows-installers`
-- Artifact size: 7,455,619 bytes
-- Artifact SHA-256: `b7258961a72f35bf2e5d99ed0161598bc0f9037afa83ec2efdbb31aa037de322`
-- Artifact expires: 2027-01-07 05:25:37 UTC
+- Artifact size: 7,452,527 bytes
+- Artifact SHA-256: `dde4fed14bef13b57c64d7d50b3710644136f909c7e2f6fbb86ff9dd5273a073`
+- Artifact expires: 2027-01-07 07:40:38 UTC
 - The artifact contains the CI-built Windows NSIS and MSI installers. The checksum above is for the downloaded artifact archive, not for either installer file individually.
 
-The workflow passed frontend tests/build, Rust `cargo check`, Rust tests (146 passed, 0 failed), Windows NSIS/MSI packaging, and artifact upload. This confirms build/test/package success only. It does not prove interactive installation, upgrade, uninstall, or runtime acceptance on a physical Windows device.
+The workflow passed frontend tests/build, Rust `cargo check` and `cargo test`, Windows NSIS/MSI packaging, and artifact upload on the exact main commit above. This confirms build/test/package success only. It does not prove interactive installation, upgrade, uninstall, or runtime acceptance on a physical Windows device.
 
 Download the artifact from the workflow run above. After downloading, record the exact installer filename and calculate its individual SHA-256 before running the tests. Do not reuse checksums from older artifacts.
-
-Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. Record the exact artifact name, commit SHA, Windows edition/build, display scaling, monitor layout, and timezone for each test run.
-
 
 Use this checklist with the NSIS and MSI artifacts produced by GitHub Actions. Record the exact artifact name, commit SHA, Windows edition/build, display scaling, monitor layout, and timezone for each test run.
 
