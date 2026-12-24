@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>, pub std::path::PathBuf);
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 
 fn apply_migration(connection: &Connection, sql: &str) -> rusqlite::Result<()> {
     connection.execute_batch("BEGIN IMMEDIATE;")?;
@@ -55,6 +55,10 @@ pub fn migrate(connection: &Connection) -> rusqlite::Result<()> {
     }
     if version < 7 {
         apply_migration(connection, include_str!("../migrations/0007_app_settings.sql"))?;
+        version = 7;
+    }
+    if version < 8 {
+        apply_migration(connection, include_str!("../migrations/0008_reminder_schedule_version.sql"))?;
     }
     Ok(())
 }
@@ -438,6 +442,49 @@ mod tests {
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
         assert_eq!((x, y, monitor_id.as_deref()), (Some(-1200.0), Some(80.0), Some("DISPLAY2")));
         assert_eq!(scale_factor, 1.0, "legacy window positions receive a safe default scale");
+    }
+
+    #[test]
+    fn v7_migration_adds_reminder_schedule_versions_without_losing_history() {
+        let connection = Connection::open_in_memory().expect("database should open");
+        for migration in [
+            include_str!("../migrations/0001_initial.sql"),
+            include_str!("../migrations/0002_reminder_delivery_state.sql"),
+            include_str!("../migrations/0003_reminder_snooze.sql"),
+            include_str!("../migrations/0004_note_categories_tags.sql"),
+            include_str!("../migrations/0005_task_state_history.sql"),
+            include_str!("../migrations/0006_note_window_monitor_scale.sql"),
+            include_str!("../migrations/0007_app_settings.sql"),
+        ] {
+            connection.execute_batch(migration).expect("v7 schema should initialize");
+        }
+        connection.execute(
+            "INSERT INTO tasks (id, title, status, created_at, updated_at) VALUES ('legacy-reminder-task', 'Legacy reminder', 'todo', 1, 1)",
+            [],
+        ).expect("legacy task should be inserted");
+        connection.execute(
+            "INSERT INTO reminders (id, task_id, kind, trigger_at, timezone, is_enabled, next_fire_at, created_at, updated_at)
+             VALUES ('legacy-reminder', 'legacy-reminder-task', 'due_time', 500, 'local', 1, 500, 1, 1)",
+            [],
+        ).expect("legacy reminder should be inserted");
+        connection.execute(
+            "INSERT INTO reminder_executions (id, reminder_id, occurrence_key, scheduled_at, fired_at, delivery_status)
+             VALUES ('legacy-execution', 'legacy-reminder', '500', 500, 500, 'delivered')",
+            [],
+        ).expect("legacy execution should be inserted");
+
+        migrate(&connection).expect("v7 database should migrate to v8");
+
+        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        let schedule_versions: (i64, i64) = connection.query_row(
+            "SELECT r.schedule_version, e.schedule_version
+             FROM reminders r JOIN reminder_executions e ON e.reminder_id = r.id
+             WHERE r.id = 'legacy-reminder'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(version, 8);
+        assert_eq!(schedule_versions, (1, 1));
     }
 
 }
